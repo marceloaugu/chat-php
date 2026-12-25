@@ -38,6 +38,12 @@ if ($api_timeout <= 0) {
     $api_timeout = 900;
 }
 
+// Opcional: máximo de tokens de resposta (0 = não envia o parâmetro e o servidor decide).
+$api_max_tokens = (int)($_ENV['API_MAX_TOKENS'] ?? getenv('API_MAX_TOKENS') ?: 0);
+if ($api_max_tokens < 0) {
+    $api_max_tokens = 0;
+}
+
 // Configurações da API OpenAI (ou endpoint compatível padrão /v1) — usadas quando API_TYPE=openai
 $openai_api_key = $_ENV['OPENAI_API_KEY'] ?? getenv('OPENAI_API_KEY') ?: 'ollama';
 $openai_base_url = $_ENV['OPENAI_BASE_URL'] ?? getenv('OPENAI_BASE_URL') ?: 'http://127.0.0.1:11434/v1';

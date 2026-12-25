@@ -47,7 +47,7 @@ function connect_and_setup_db($host, $db, $user, $pass, $charset, $options) {
         id INT AUTO_INCREMENT PRIMARY KEY,
         title VARCHAR(255) DEFAULT 'Nova Conversa',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )");
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
 
     // Cria tabela messages se não existir
     $pdo->exec("CREATE TABLE IF NOT EXISTS messages (
@@ -55,10 +55,10 @@ function connect_and_setup_db($host, $db, $user, $pass, $charset, $options) {
         conversation_id INT,
         role ENUM('user', 'assistant') NOT NULL,
         model VARCHAR(100) DEFAULT NULL,
-        content TEXT NOT NULL,
+        content MEDIUMTEXT NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-    )");
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
 
     // Garante que a coluna 'model' existe na tabela 'messages'
     $stmt = $pdo->query("SHOW COLUMNS FROM messages LIKE 'model'");
@@ -70,6 +70,34 @@ function connect_and_setup_db($host, $db, $user, $pass, $charset, $options) {
     $stmt_m = $pdo->query("SHOW COLUMNS FROM messages LIKE 'metrics'");
     if (!$stmt_m->fetch()) {
         $pdo->exec("ALTER TABLE messages ADD COLUMN metrics TEXT DEFAULT NULL AFTER content");
+    }
+
+    // Garante utf8mb4 e MEDIUMTEXT em bancos já existentes, preservando collation utf8mb4 atual (ex.: utf8mb4_general_ci)
+    try {
+        $stmtContentCol = $pdo->query("SHOW FULL COLUMNS FROM messages LIKE 'content'");
+        $contentCol = $stmtContentCol ? $stmtContentCol->fetch() : null;
+        if ($contentCol) {
+            $colType = strtolower((string)($contentCol['Type'] ?? ''));
+            $colCollation = (string)($contentCol['Collation'] ?? '');
+            $isUtf8mb4 = (stripos($colCollation, 'utf8mb4_') === 0);
+            if ($colType === 'text' || !$isUtf8mb4) {
+                $targetCollation = ($isUtf8mb4 && preg_match('/^[a-z0-9_]+$/i', $colCollation))
+                    ? $colCollation
+                    : 'utf8mb4_unicode_ci';
+                $pdo->exec("ALTER TABLE messages MODIFY COLUMN content MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE $targetCollation NOT NULL");
+            }
+        }
+
+        $stmtTitleCol = $pdo->query("SHOW FULL COLUMNS FROM conversations LIKE 'title'");
+        $titleCol = $stmtTitleCol ? $stmtTitleCol->fetch() : null;
+        if ($titleCol) {
+            $titleCollation = (string)($titleCol['Collation'] ?? '');
+            if (stripos($titleCollation, 'utf8mb4_') !== 0) {
+                $pdo->exec("ALTER TABLE conversations CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            }
+        }
+    } catch (\PDOException $e) {
+        // Ignora caso o usuário do banco não tenha permissão de ALTER
     }
 
     // Cria tabela message_attachments se não existir

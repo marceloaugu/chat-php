@@ -13,6 +13,197 @@ require_once 'ollama.php';
 $is_ollama = ($api_type === 'ollama');
 $api_label = $is_ollama ? 'Ollama' : 'OpenAI';
 
+/**
+ * Decodifica JSON mesmo quando o servidor SSE dividiu uma sequência UTF-8 multi-byte entre chunks.
+ * Escapa bytes brutos >= 0x80 em PUA (U+E080..U+E0FF), decodifica e restaura os bytes originais.
+ */
+function decode_json_preserving_raw_bytes(string $rawJson): ?array {
+    $escaped = preg_replace_callback('/[\x80-\xFF]/', function($m) {
+        return sprintf('\\uE0%02X', ord($m[0]));
+    }, $rawJson);
+    if ($escaped === null) {
+        return null;
+    }
+
+    $decoded = json_decode($escaped, true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+
+    $restore = function(&$value) use (&$restore) {
+        if (is_string($value)) {
+            $restored = preg_replace_callback('/\xEE([\x82\x83])([\x80-\xBF])/', function($m) {
+                return chr(((ord($m[1]) & 0x03) << 6) | (ord($m[2]) & 0x3F));
+            }, $value);
+            if ($restored !== null) {
+                $value = $restored;
+            }
+        } elseif (is_array($value)) {
+            foreach ($value as &$item) {
+                $restore($item);
+            }
+            unset($item);
+        }
+    };
+    $restore($decoded);
+
+    return $decoded;
+}
+
+/**
+ * Separa um buffer de bytes em [prefixo_com_utf8_completo, cauda_utf8_incompleta].
+ */
+function split_complete_utf8(string $bytes): array {
+    $len = strlen($bytes);
+    if ($len === 0) {
+        return ['', ''];
+    }
+
+    $i = $len - 1;
+    $min = max(0, $len - 3);
+    while ($i >= $min && (ord($bytes[$i]) & 0xC0) === 0x80) {
+        $i--;
+    }
+    if ($i < $min) {
+        return [$bytes, ''];
+    }
+
+    $lead = ord($bytes[$i]);
+    if ($lead >= 0xC2 && $lead <= 0xDF) {
+        $expected = 2;
+    } elseif ($lead >= 0xE0 && $lead <= 0xEF) {
+        $expected = 3;
+    } elseif ($lead >= 0xF0 && $lead <= 0xF4) {
+        $expected = 4;
+    } else {
+        return [$bytes, ''];
+    }
+
+    if (($len - $i) < $expected) {
+        return [substr($bytes, 0, $i), substr($bytes, $i)];
+    }
+
+    return [$bytes, ''];
+}
+
+/**
+ * Normaliza cercas de código Markdown (``` ou ~~~) quando o LLM cola abertura/fechamento
+ * ao código ou texto adjacente (ex.: "</html```" ou "```### Título").
+ */
+function normalize_markdown_fences(string $text): string {
+    if ($text === '' || (strpos($text, '```') === false && strpos($text, '~~~') === false)) {
+        return $text;
+    }
+
+    $normalized = str_replace(["\r\n", "\r"], "\n", $text);
+    $lines = explode("\n", $normalized);
+    $out = [];
+
+    $inCode = false;
+    $fenceChar = '';
+    $fenceLen = 0;
+    $codeLang = '';
+
+    foreach ($lines as $line) {
+        if (!$inCode) {
+            if (preg_match('/^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/', $line, $m)) {
+                $char = $m[1][0];
+                $info = $m[2];
+                if ($char !== '`' || strpos($info, '`') === false) {
+                    $inCode = true;
+                    $fenceChar = $char;
+                    $fenceLen = strlen($m[1]);
+                    $tokens = preg_split('/\s+/', trim($info));
+                    $codeLang = strtolower($tokens[0] ?? '');
+                }
+                $out[] = $line;
+                continue;
+            }
+
+            if (preg_match('/^([^`\n]*\S)[ \t]*(`{3,})([a-zA-Z0-9_+#.-]+)[ \t]*$/', $line, $m)) {
+                $out[] = $m[1];
+                $out[] = $m[2] . $m[3];
+                $inCode = true;
+                $fenceChar = '`';
+                $fenceLen = strlen($m[2]);
+                $codeLang = strtolower($m[3]);
+                continue;
+            }
+
+            $out[] = $line;
+            continue;
+        }
+
+        $q = preg_quote($fenceChar, '/');
+        $closeExact = '/^[ ]{0,3}' . $q . '{' . $fenceLen . ',}[ \t]*$/';
+        if (preg_match($closeExact, $line)) {
+            $out[] = $line;
+            $inCode = false;
+            $fenceChar = '';
+            $fenceLen = 0;
+            $codeLang = '';
+            continue;
+        }
+
+        $closeAtEnd = '/^(.*\S)[ \t]*(' . $q . '{' . $fenceLen . ',})[ \t]*$/';
+        if (preg_match($closeAtEnd, $line, $m)) {
+            $out[] = $m[1];
+            $out[] = $m[2];
+            $inCode = false;
+            $fenceChar = '';
+            $fenceLen = 0;
+            $codeLang = '';
+            continue;
+        }
+
+        if ($codeLang !== 'markdown' && $codeLang !== 'md') {
+            $closeAtStart = '/^[ ]{0,3}(' . $q . '{' . $fenceLen . ',})([ \t]*\S.*)$/';
+            if (preg_match($closeAtStart, $line, $m) && !preg_match('/' . $q . '{' . $fenceLen . ',}/', $m[2])) {
+                $out[] = $m[1];
+                $out[] = ltrim($m[2]);
+                $inCode = false;
+                $fenceChar = '';
+                $fenceLen = 0;
+                $codeLang = '';
+                continue;
+            }
+        }
+
+        $out[] = $line;
+    }
+
+    return implode("\n", $out);
+}
+
+/**
+ * Remove caracteres de substituição (U+FFFD) e seletores de variação órfãos (U+FE0F/U+200D),
+ * preservando emojis válidos e indentação de listas Markdown.
+ */
+function sanitize_model_output(string $text): string {
+    if ($text === '') {
+        return '';
+    }
+
+    if (function_exists('mb_scrub')) {
+        $text = mb_scrub($text, 'UTF-8');
+    }
+
+    $patterns = [
+        '/([ \t])\x{FFFD}+[\x{FE0F}\x{200D}]*[ \t]+/u' => '$1',
+        '/(^|\n)\x{FFFD}+[\x{FE0F}\x{200D}]*[ \t]*/u' => '$1',
+        '/\x{FFFD}+[\x{FE0F}\x{200D}]*/u'             => '',
+        '/(^|[\s#*\->])\x{FE0F}+/um'                   => '$1',
+    ];
+    foreach ($patterns as $pattern => $replacement) {
+        $cleaned = preg_replace($pattern, $replacement, $text);
+        if ($cleaned !== null) {
+            $text = $cleaned;
+        }
+    }
+
+    return normalize_markdown_fences($text);
+}
+
 set_time_limit(0);
 ignore_user_abort(true);
 
@@ -61,49 +252,10 @@ if ($prompt === '' && empty($uploadedAttachments)) {
     exit;
 }
 
-// 1. Recuperar contexto relevante (RAG Simplificado)
-$context_extra = "";
-if ($prompt !== '') {
-    $words = explode(' ', preg_replace('/[^a-zA-Z0-9áàâãéèêíïóôõöúçñ ]/u', '', $prompt));
-    $keywords = array_filter($words, function($w) { return mb_strlen($w) > 3; });
-
-    if (!empty($keywords)) {
-        $clauses = [];
-        $params = [];
-        foreach ($keywords as $word) {
-            $clauses[] = "content LIKE ?";
-            $params[] = "%$word%";
-        }
-        
-        $sql_rag = "SELECT content FROM messages 
-                    WHERE conversation_id = ? 
-                    AND content != ?
-                    AND (" . implode(" OR ", $clauses) . ") 
-                    ORDER BY created_at DESC LIMIT 3";
-        
-        $stmt_rag = $pdo->prepare($sql_rag);
-        $stmt_rag->execute(array_merge([$conversation_id, $prompt], $params));
-        $related_messages = $stmt_rag->fetchAll(PDO::FETCH_COLUMN);
-        
-        if (!empty($related_messages)) {
-            $cleaned_related = [];
-            foreach ($related_messages as $rm) {
-                $cleaned = trim(preg_replace('/<think>[\s\S]*?<\/think>/i', '', $rm));
-                if (!empty($cleaned)) {
-                    $cleaned_related[] = $cleaned;
-                }
-            }
-            if (!empty($cleaned_related)) {
-                $context_extra = "Informações relevantes de mensagens anteriores:\n- " . implode("\n- ", $cleaned_related) . "\n\n";
-            }
-        }
-    }
-}
-
-// 2. Recuperar o modelo selecionado
+// 1. Recuperar o modelo selecionado
 $model = $_POST['model'] ?? ($is_ollama ? 'phi3:mini' : 'gpt-4o');
 
-// 3. Salva a mensagem do usuário e seus anexos no banco
+// 2. Salva a mensagem do usuário e seus anexos no banco
 try {
     $stmt = $pdo->prepare("INSERT INTO messages (conversation_id, role, model, content) VALUES (?, 'user', ?, ?)");
     $stmt->execute([$conversation_id, $model, $prompt]);
@@ -142,7 +294,7 @@ try {
     exit;
 }
 
-// 4. Recuperar histórico recente (últimas 6 mensagens) e seus anexos
+// 3. Recuperar histórico recente (últimas 6 mensagens) e seus anexos
 $stmt_hist = $pdo->prepare("SELECT id, role, content FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 6");
 $stmt_hist->execute([$conversation_id]);
 $history = array_reverse($stmt_hist->fetchAll());
@@ -164,6 +316,54 @@ if (!empty($historyIds)) {
     }
 }
 
+// 4. Recuperar contexto relevante fora do histórico recente (RAG Simplificado sem duplicação)
+$context_extra = "";
+if ($prompt !== '') {
+    $words = explode(' ', preg_replace('/[^a-zA-Z0-9áàâãéèêíïóôõöúçñ ]/u', '', $prompt));
+    $keywords = array_filter($words, function($w) { return mb_strlen($w) > 3; });
+
+    if (!empty($keywords)) {
+        $clauses = [];
+        $params = [];
+        foreach ($keywords as $word) {
+            $clauses[] = "content LIKE ?";
+            $params[] = "%$word%";
+        }
+
+        $excludeSql = "";
+        $excludeParams = [];
+        if (!empty($historyIds)) {
+            $excludePlaceholders = implode(',', array_fill(0, count($historyIds), '?'));
+            $excludeSql = "AND id NOT IN ($excludePlaceholders)";
+            $excludeParams = $historyIds;
+        }
+
+        $sql_rag = "SELECT content FROM messages 
+                    WHERE conversation_id = ? 
+                    $excludeSql
+                    AND content != ?
+                    AND (" . implode(" OR ", $clauses) . ") 
+                    ORDER BY created_at DESC LIMIT 3";
+
+        $stmt_rag = $pdo->prepare($sql_rag);
+        $stmt_rag->execute(array_merge([$conversation_id], $excludeParams, [$prompt], $params));
+        $related_messages = $stmt_rag->fetchAll(PDO::FETCH_COLUMN);
+
+        if (!empty($related_messages)) {
+            $cleaned_related = [];
+            foreach ($related_messages as $rm) {
+                $cleaned = trim(preg_replace('/<think>[\s\S]*?<\/think>/i', '', $rm));
+                if (!empty($cleaned)) {
+                    $cleaned_related[] = $cleaned;
+                }
+            }
+            if (!empty($cleaned_related)) {
+                $context_extra = "Informações relevantes de mensagens anteriores:\n- " . implode("\n- ", $cleaned_related) . "\n\n";
+            }
+        }
+    }
+}
+
 // Parâmetro para ativar ou desativar o raciocínio
 $think_param = $_POST['think'] ?? '1';
 $think_enabled = ($think_param === '1' || $think_param === 'true');
@@ -179,13 +379,16 @@ $messages = [];
 $system_role = $is_o_series ? 'developer' : 'system';
 $qwen_switch = (!$is_ollama && $is_qwen_reasoning && !$think_enabled) ? " /no_think" : "";
 
+$formatting_guidelines = " Formate sempre em Markdown bem estruturado: use títulos hierárquicos (##, ###), listas com marcadores ou numeradas, negrito para termos-chave, blocos de código cercados com a linguagem indicada (sempre abra e feche ``` em linhas isoladas, nunca colado ao código ou texto) e tabelas GFM válidas (cada linha em sua própria linha, com todas as colunas completas). Evite excesso de emojis decorativos e conclua todas as seções e tabelas iniciadas.";
+
 if (!empty($context_extra)) {
-    $messages[] = ["role" => $system_role, "content" => "Você é um assistente útil. Use estas " . $context_extra . $qwen_switch];
+    $system_content = "Você é um assistente útil e claro." . $formatting_guidelines . " Use estas " . $context_extra . $qwen_switch;
 } else if ($think_enabled) {
-    $messages[] = ["role" => $system_role, "content" => "Você é um assistente prestativo e inteligente."];
+    $system_content = "Você é um assistente prestativo e inteligente." . $formatting_guidelines;
 } else {
-    $messages[] = ["role" => $system_role, "content" => "Você é um assistente útil e direto ao ponto. Responda de forma concisa e sem raciocínio prévio." . $qwen_switch];
+    $system_content = "Você é um assistente útil e direto ao ponto. Responda de forma concisa e sem raciocínio prévio." . $formatting_guidelines . $qwen_switch;
 }
+$messages[] = ["role" => $system_role, "content" => $system_content];
 
 // Aloca o orçamento de imagens das mensagens mais recentes para as mais antigas
 $remainingImageBudget = ATTACHMENT_MAX_HISTORY_IMAGES;
@@ -221,7 +424,7 @@ if ($is_ollama) {
     $url = "$ollama_host/api/chat";
     // Modelos sem raciocínio recusam o parâmetro "think"; por isso só é enviado quando faz sentido
     $think = ($think_enabled || $is_reasoning_model) ? $think_enabled : null;
-    $data = ollama_build_payload($model, $messages, $think, $ollama_num_gpu, $ollama_num_ctx);
+    $data = ollama_build_payload($model, $messages, $think, $ollama_num_gpu, $ollama_num_ctx, $api_max_tokens);
 } else {
     $url = "$openai_base_url/chat/completions";
     $data = [
@@ -232,6 +435,10 @@ if ($is_ollama) {
             "include_usage" => true
         ]
     ];
+
+    if ($api_max_tokens > 0) {
+        $data["max_tokens"] = $api_max_tokens;
+    }
 
     // Para modelos que suportam parâmetro reasoning_effort (como o1, o3-mini)
     if ($is_o_series) {
@@ -265,6 +472,10 @@ flush();
 $full_thinking = "";
 $full_content = "";
 $final_metrics = null;
+$finish_reason = null;
+$utf8_buf_content = "";
+$utf8_buf_think = "";
+$utf8_think_key = "reasoning_content";
 $start_time = microtime(true);
 $first_token_time = null;
 $streamed_tokens_count = 0;
@@ -279,9 +490,43 @@ $emit = function($text) {
     flush();
 };
 
+// Descarrega bytes UTF-8 pendentes (ex.: sequência incompleta no fim do stream)
+$flushUtf8Buffers = function() use (
+    &$utf8_buf_content, &$utf8_buf_think, &$utf8_think_key,
+    &$full_content, &$full_thinking, $emit
+) {
+    if ($utf8_buf_think === '' && $utf8_buf_content === '') {
+        return;
+    }
+
+    $delta = [];
+    if ($utf8_buf_think !== '') {
+        $flushedThink = sanitize_model_output($utf8_buf_think);
+        $utf8_buf_think = '';
+        if ($flushedThink !== '') {
+            $full_thinking .= $flushedThink;
+            $delta[$utf8_think_key] = $flushedThink;
+        }
+    }
+    if ($utf8_buf_content !== '') {
+        $flushedContent = sanitize_model_output($utf8_buf_content);
+        $utf8_buf_content = '';
+        if ($flushedContent !== '') {
+            $full_content .= $flushedContent;
+            $delta['content'] = $flushedContent;
+        }
+    }
+    if (!empty($delta)) {
+        $event = ['choices' => [['index' => 0, 'delta' => $delta]]];
+        $emit('data: ' . json_encode($event, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
+    }
+};
+
 $processLine = function($rawLine) use (
-    &$full_thinking, &$full_content, &$final_metrics, &$start_time, &$first_token_time, &$streamed_tokens_count,
-    &$stream_error, $is_ollama, $emit, &$processLine
+    &$full_thinking, &$full_content, &$final_metrics, &$finish_reason,
+    &$utf8_buf_content, &$utf8_buf_think, &$utf8_think_key,
+    &$start_time, &$first_token_time, &$streamed_tokens_count,
+    &$stream_error, $is_ollama, $emit, $flushUtf8Buffers, &$processLine
 ) {
     $line = trim($rawLine);
     if ($line === '' || strpos($line, ':') === 0) return;
@@ -294,6 +539,9 @@ $processLine = function($rawLine) use (
             $stream_error = is_string($native['error']) ? $native['error'] : json_encode($native['error']);
             return;
         }
+        if (!empty($native['done_reason'])) {
+            $finish_reason = (string)$native['done_reason'];
+        }
         foreach (ollama_to_stream_events($native) as $event) {
             $processLine('data: ' . json_encode($event, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
         }
@@ -303,62 +551,142 @@ $processLine = function($rawLine) use (
         return;
     }
 
-    // Repassa a linha SSE ao cliente
-    $emit($line);
-
     $dataStr = $line;
     if (strpos($line, 'data:') === 0) {
         $dataStr = trim(substr($line, 5));
     }
 
     if ($dataStr === '[DONE]') {
+        $flushUtf8Buffers();
+        $emit($line);
         return;
     }
 
+    $usedRawRecovery = false;
     $json = json_decode($dataStr, true);
-    if ($json && is_array($json)) {
-        // 1. Processa escolhas e deltas da resposta OpenAI (/v1/chat/completions)
-        if (isset($json['choices'][0]['delta'])) {
+    if (!is_array($json) && json_last_error() === JSON_ERROR_UTF8) {
+        $json = decode_json_preserving_raw_bytes($dataStr);
+        $usedRawRecovery = is_array($json);
+    }
+
+    if (!$json || !is_array($json)) {
+        $emit($line);
+        return;
+    }
+
+    $shouldReemit = $usedRawRecovery;
+    $choiceFinishReason = null;
+    $thinkKeyPresent = null;
+
+    // 1. Processa escolhas e deltas da resposta OpenAI (/v1/chat/completions)
+    if (isset($json['choices'][0]) && is_array($json['choices'][0])) {
+        if (isset($json['choices'][0]['finish_reason']) && $json['choices'][0]['finish_reason'] !== null && $json['choices'][0]['finish_reason'] !== '') {
+            $choiceFinishReason = (string)$json['choices'][0]['finish_reason'];
+            $finish_reason = $choiceFinishReason;
+        }
+
+        if (isset($json['choices'][0]['delta']) && is_array($json['choices'][0]['delta'])) {
             if ($first_token_time === null) {
                 $first_token_time = microtime(true);
             }
 
-            $delta = $json['choices'][0]['delta'];
+            $delta = &$json['choices'][0]['delta'];
 
-            // Suporte para pensamento / raciocínio (OpenAI-compatible / DeepSeek / Ollama / Qwen / o1 / o3)
-            $think_chunk = $delta['reasoning_content'] ?? $delta['reasoning'] ?? $delta['thought'] ?? $delta['thinking'] ?? '';
-            if ($think_chunk !== '') {
-                $full_thinking .= $think_chunk;
-                $streamed_tokens_count++;
+            // Identifica chave de pensamento / raciocínio (OpenAI-compatible / DeepSeek / Ollama / Qwen / o1 / o3)
+            foreach (['reasoning_content', 'reasoning', 'thought', 'thinking'] as $tk) {
+                if (array_key_exists($tk, $delta) && is_string($delta[$tk])) {
+                    $thinkKeyPresent = $tk;
+                    $utf8_think_key = $tk;
+                    break;
+                }
+            }
+
+            if ($thinkKeyPresent !== null && ($delta[$thinkKeyPresent] !== '' || $utf8_buf_think !== '')) {
+                if ($usedRawRecovery || $utf8_buf_think !== '') {
+                    $shouldReemit = true;
+                    $combinedThink = $utf8_buf_think . $delta[$thinkKeyPresent];
+                    list($completeThink, $utf8_buf_think) = split_complete_utf8($combinedThink);
+                    if ($completeThink !== '' && !mb_check_encoding($completeThink, 'UTF-8') && function_exists('mb_scrub')) {
+                        $completeThink = mb_scrub($completeThink, 'UTF-8');
+                    }
+                    $delta[$thinkKeyPresent] = $completeThink;
+                    $thinkChunk = $completeThink;
+                } else {
+                    $thinkChunk = $delta[$thinkKeyPresent];
+                }
+
+                if ($thinkChunk !== '') {
+                    $full_thinking .= $thinkChunk;
+                    $streamed_tokens_count++;
+                }
             }
 
             // Conteúdo normal da resposta
-            if (isset($delta['content']) && $delta['content'] !== '') {
-                $full_content .= $delta['content'];
-                $streamed_tokens_count++;
+            if (array_key_exists('content', $delta) && is_string($delta['content']) && ($delta['content'] !== '' || $utf8_buf_content !== '')) {
+                if ($usedRawRecovery || $utf8_buf_content !== '') {
+                    $shouldReemit = true;
+                    $combinedContent = $utf8_buf_content . $delta['content'];
+                    list($completeContent, $utf8_buf_content) = split_complete_utf8($combinedContent);
+                    if ($completeContent !== '' && !mb_check_encoding($completeContent, 'UTF-8') && function_exists('mb_scrub')) {
+                        $completeContent = mb_scrub($completeContent, 'UTF-8');
+                    }
+                    $delta['content'] = $completeContent;
+                    $contentChunk = $completeContent;
+                } else {
+                    $contentChunk = $delta['content'];
+                }
+
+                if ($contentChunk !== '') {
+                    $full_content .= $contentChunk;
+                    $streamed_tokens_count++;
+                }
             }
+
+            unset($delta);
         }
+    }
 
-        // 2. Processa estatísticas de uso (stream_options: include_usage)
-        if (isset($json['usage']) && is_array($json['usage'])) {
-            $now = microtime(true);
-            $total_sec = round($now - $start_time, 2);
-            $gen_sec = ($first_token_time !== null) ? round($now - $first_token_time, 2) : $total_sec;
+    // 2. Processa estatísticas de uso (stream_options: include_usage)
+    if (isset($json['usage']) && is_array($json['usage'])) {
+        $now = microtime(true);
+        $total_sec = round($now - $start_time, 2);
+        $gen_sec = ($first_token_time !== null) ? round($now - $first_token_time, 2) : $total_sec;
 
-            $prompt_tokens = $json['usage']['prompt_tokens'] ?? 0;
-            $completion_tokens = $json['usage']['completion_tokens'] ?? $streamed_tokens_count;
-            $total_tokens = $json['usage']['total_tokens'] ?? ($prompt_tokens + $completion_tokens);
+        $prompt_tokens = $json['usage']['prompt_tokens'] ?? 0;
+        $completion_tokens = $json['usage']['completion_tokens'] ?? $streamed_tokens_count;
+        $total_tokens = $json['usage']['total_tokens'] ?? ($prompt_tokens + $completion_tokens);
 
-            $tok_per_sec = ($gen_sec > 0.05 && $completion_tokens > 0) ? round($completion_tokens / $gen_sec, 1) : 0;
+        $tok_per_sec = ($gen_sec > 0.05 && $completion_tokens > 0) ? round($completion_tokens / $gen_sec, 1) : 0;
 
-            $final_metrics = json_encode([
-                'eval_count' => $completion_tokens,
-                'prompt_eval_count' => $prompt_tokens,
-                'total_tokens' => $total_tokens,
-                'total_sec' => $total_sec,
-                'tok_per_sec' => $tok_per_sec
-            ]);
+        $final_metrics = json_encode([
+            'eval_count' => $completion_tokens,
+            'prompt_eval_count' => $prompt_tokens,
+            'total_tokens' => $total_tokens,
+            'total_sec' => $total_sec,
+            'tok_per_sec' => $tok_per_sec,
+            'finish_reason' => $finish_reason
+        ]);
+    }
+
+    // Repassa a linha SSE (re-codificada em UTF-8 válido quando houve buffer/recuperação)
+    if ($shouldReemit) {
+        $reDelta = $json['choices'][0]['delta'] ?? [];
+        $hasUsefulDelta = (
+            (isset($reDelta['content']) && $reDelta['content'] !== '')
+            || (isset($reDelta['role']) && $reDelta['role'] !== '')
+            || !empty($reDelta['tool_calls'])
+            || ($thinkKeyPresent !== null && isset($reDelta[$thinkKeyPresent]) && $reDelta[$thinkKeyPresent] !== '')
+        );
+        $hasMeta = ($choiceFinishReason !== null || (isset($json['usage']) && is_array($json['usage'])));
+        if ($hasUsefulDelta || $hasMeta) {
+            $emit('data: ' . json_encode($json, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
         }
+    } else {
+        $emit($line);
+    }
+
+    if ($choiceFinishReason !== null) {
+        $flushUtf8Buffers();
     }
 };
 
@@ -557,6 +885,8 @@ if (
     $request_error = $executeStream($data);
 }
 
+$flushUtf8Buffers();
+
 if ($request_error !== null) {
     $emit('data: ' . json_encode(["error" => "Erro na API $api_label: $request_error"], JSON_INVALID_UTF8_SUBSTITUTE));
 }
@@ -574,7 +904,8 @@ if ($final_metrics === null && ($full_content !== '' || $full_thinking !== '')) 
         'prompt_eval_count' => 0,
         'total_tokens' => $completion_tokens,
         'total_sec' => $total_sec,
-        'tok_per_sec' => $tok_per_sec
+        'tok_per_sec' => $tok_per_sec,
+        'finish_reason' => $finish_reason
     ]);
 
     // Envia evento de usage sintetizado para o frontend exibir as métricas ao finalizar
@@ -583,14 +914,18 @@ if ($final_metrics === null && ($full_content !== '' || $full_thinking !== '')) 
             'prompt_tokens' => 0,
             'completion_tokens' => $completion_tokens,
             'total_tokens' => $completion_tokens
-        ]
+        ],
+        'finish_reason' => $finish_reason
     ]);
     echo "data: $usageEvent\n\n";
     echo "data: [DONE]\n\n";
     flush();
 }
 
-// 7. Salva a resposta da IA no banco de dados
+// 7. Salva a resposta da IA no banco de dados (higienizada contra U+FFFD e seletores órfãos)
+$full_thinking = sanitize_model_output($full_thinking);
+$full_content = sanitize_model_output($full_content);
+
 $full_response = "";
 if (!empty($full_thinking)) {
     if (stripos($full_content, '<think>') === false && stripos($full_content, '</think>') === false) {

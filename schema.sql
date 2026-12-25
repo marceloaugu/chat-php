@@ -1,22 +1,22 @@
-CREATE DATABASE IF NOT EXISTS chat_app;
+CREATE DATABASE IF NOT EXISTS chat_app CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE chat_app;
 
 CREATE TABLE IF NOT EXISTS conversations (
     id INT AUTO_INCREMENT PRIMARY KEY,
     title VARCHAR(255) DEFAULT 'Nova Conversa',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS messages (
     id INT AUTO_INCREMENT PRIMARY KEY,
     conversation_id INT,
     role ENUM('user', 'assistant') NOT NULL,
     model VARCHAR(100) DEFAULT NULL,
-    content TEXT NOT NULL,
+    content MEDIUMTEXT NOT NULL,
     metrics TEXT DEFAULT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-);
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS message_attachments (
     id INT AUTO_INCREMENT PRIMARY KEY,

@@ -16,7 +16,8 @@ Este projeto unifica os antigos `chat-php-openai` e `chat-php-ollama`.
 O **`chat-php`** disponibiliza uma interface leve, responsiva e sem dependências de frameworks pesados para interagir com modelos de linguagem locais ou remotos. O foco do projeto é oferecer:
 
 * Escolha entre a API compatível com OpenAI e a API nativa do Ollama por configuração (`API_TYPE`), sem alterar código.
-* Streaming fluido de tokens em tempo real via **Server-Sent Events (SSE)** (compatível com cURL ou fallback nativo via socket TCP/SSL direto em ambientes XAMPP sem `php_curl`).
+* Streaming fluido de tokens em tempo real via **Server-Sent Events (SSE)** (compatível com cURL ou fallback nativo via socket TCP/SSL direto em ambientes XAMPP sem `php_curl`), com reconstrução de sequências UTF-8 multi-byte fragmentadas entre chunks (preservando emojis de 4 bytes na tela e no banco).
+* Renderização Markdown completa (GFM com títulos, listas aninhadas, tabelas com rolagem horizontal, citações, links externos e código inline/bloco) e detecção de corte por limite de tokens (`finish_reason: "length"`) com botão **Continuar resposta**.
 * Suporte nativo à visualização de cadeias de raciocínio (*Chain-of-Thought* / *Reasoning*), recolhíveis na interface.
 * Telemetria de desempenho em tempo real e consolidada por mensagem (velocidade em `tok/s`, tempo total em segundos e contagem de tokens de prompt e resposta).
 * Gerenciamento completo de conversas na barra lateral (**criar**, **renomear** e **excluir** conversas) e botões dedicados para **copiar a resposta completa** ou **copiar trechos de código** com identificação da linguagem.
@@ -137,7 +138,7 @@ chat-php/
 3. Ajuste as variáveis no arquivo `.env` conforme o seu ambiente de banco de dados e endpoint de inferência.
 
 4. **Banco de Dados (Automático ou Manual):**
-   * **Automático:** Caso o usuário configurado em `DB_USER` possua permissão de `CREATE DATABASE`, o arquivo `db.php` criará automaticamente o banco `chat_app`, as tabelas `conversations` e `messages` e as colunas adicionais (`model` e `metrics`) na primeira requisição.
+   * **Automático:** Caso o usuário configurado em `DB_USER` possua permissão de `CREATE DATABASE`, o arquivo `db.php` criará automaticamente o banco `chat_app`, as tabelas `conversations` e `messages` e as colunas adicionais (`model` e `metrics`) na primeira requisição. Em bancos novos e existentes, também garante `utf8mb4` (preservando a collation `utf8mb4_*` já utilizada) e `MEDIUMTEXT` em `messages.content` para respostas longas com raciocínio.
    * **Manual:** Caso prefira criar previamente o banco, importe o arquivo `schema.sql`:
      ```bash
      mysql -u root -p < schema.sql
@@ -158,6 +159,7 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 | `OLLAMA_NUM_GPU` | *(modo `ollama`)* Camadas enviadas à GPU | *(o Ollama decide)* | `99` |
 | `OLLAMA_NUM_CTX` | *(modo `ollama`)* Tamanho do contexto em tokens. Aumente se anexos longos forem cortados | *(o Ollama decide)* | `16384` |
 | `API_TIMEOUT` | Segundos sem receber dados do modelo antes de desistir (não limita a duração total da resposta) | `900` | `1800` |
+| `API_MAX_TOKENS` | Máximo de tokens de resposta enviados ao modelo (`openai`: `max_tokens`; `ollama`: `options.num_predict`). Útil em servidores com limite padrão baixo (ex.: `1024`), principalmente com raciocínio ativado | *(o servidor decide)* | `4096` |
 | `DB_HOST` | Host do banco de dados MySQL/MariaDB | `localhost` | `localhost` |
 | `DB_NAME` | Nome do banco de dados da aplicação | `chat_app` | `chat_app` |
 | `DB_USER` | Usuário do banco de dados | `ubuntu` | Seu usuário MySQL/MariaDB |
@@ -194,8 +196,10 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 
 ### Parâmetros de Inferência e Contexto no Código (`chat.php`)
 
-* **Janela de Histórico Recente:** Envia as últimas **6 mensagens** da conversa ativa (`ORDER BY created_at DESC LIMIT 6`), removendo blocos `<think>...</think>` de turnos anteriores para economizar tokens de contexto.
-* **RAG Simplificado Local:** Extrai palavras com mais de 3 caracteres do prompt atual e busca até **3 mensagens anteriores** na mesma conversa (`LIKE %palavra%`), injetando-as na mensagem de sistema (`role: system` ou `role: developer` para modelos `o1`/`o3`).
+* **Janela de Histórico Recente:** Envia as últimas **6 mensagens** da conversa ativa (`ORDER BY id DESC LIMIT 6`), removendo blocos `<think>...</think>` de turnos anteriores para economizar tokens de contexto.
+* **RAG Simplificado Local:** Extrai palavras com mais de 3 caracteres do prompt atual e busca até **3 mensagens anteriores** na mesma conversa (`LIKE %palavra%`), excluindo os IDs já presentes no histórico recente (`id NOT IN (...)`) para evitar duplicação de contexto, e injeta o resultado na mensagem de sistema (`role: system` ou `role: developer` para modelos `o1`/`o3`).
+* **Formatação e Reconstrução UTF-8 no Stream SSE:** O prompt de sistema orienta respostas em Markdown bem estruturado (títulos, listas, negrito, blocos de código com linguagem e tabelas GFM válidas). Durante o streaming, `chat.php` recombina bytes UTF-8 partidos entre chunks SSE, higieniza caracteres de substituição/seletores órfãos (`U+FFFD`/`U+FE0F`) e registra `finish_reason`/`done_reason` nas métricas.
+* **Limite de Tokens de Saída (`API_MAX_TOKENS`):** Quando definido com valor maior que `0`, é enviado como `max_tokens` no modo `openai` e `options.num_predict` no modo `ollama`. Quando omitido ou `0`, o servidor decide o limite.
 * **Controle de Raciocínio (`think`):**
   * Quando ativado no botão **Raciocínio ON**, instrui o sistema como assistente analítico e, para modelos da série `o1`/`o3`, define `"reasoning_effort": "medium"`.
   * Quando desativado (**Raciocínio OFF**), instrui o modelo a responder de forma concisa e sem raciocínio prévio (e define `"reasoning_effort": "low"` na série `o1`/`o3`).
@@ -324,7 +328,8 @@ Ao final do stream, `chat.php` persiste no banco de dados o raciocínio encapsul
   "prompt_eval_count": 34,
   "total_tokens": 214,
   "total_sec": 9.12,
-  "tok_per_sec": 19.7
+  "tok_per_sec": 19.7,
+  "finish_reason": "stop"
 }
 ```
 
@@ -339,6 +344,8 @@ Ao final do stream, `chat.php` persiste no banco de dados o raciocínio encapsul
   * Se a aplicação PHP estiver rodando dentro de um container Docker e o servidor de inferência estiver no host, utilize `http://host.docker.internal:<porta>` (com `/v1` no modo `openai`) em vez de `127.0.0.1`.
 * **Erro `Erro ao conectar ou configurar o banco de dados`:**
   * Confirme se o serviço MySQL/MariaDB está ativo e se as credenciais `DB_HOST`, `DB_USER` e `DB_PASS` no arquivo `.env` estão corretas.
+* **Respostas cortadas no meio (ex.: por volta de 1024 tokens ou no meio de tabelas):**
+  * Servidores compatíveis com OpenAI (como **Pantheon**, `vLLM` ou `llama-server`) podem aplicar um `max_tokens` padrão baixo quando o cliente omite esse campo — e em modelos de raciocínio esse limite soma o bloco `<think>` mais a resposta final. Defina `API_MAX_TOKENS=4096` (ou `8192`) no `.env` e/ou clique no botão **Continuar resposta** exibido quando o servidor retorna `finish_reason: "length"`.
 * **Erro de tempo esgotado ao enviar um arquivo:**
   * O modelo precisa ler o arquivo inteiro antes do primeiro token (até 60.000 caracteres por anexo), o que pode levar vários minutos sem GPU. Aumente `API_TIMEOUT` no `.env`, envie um arquivo menor ou use um modelo mais leve.
 * **Streaming não aparece token a token (resposta chega toda de uma vez):**

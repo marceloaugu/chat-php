@@ -369,8 +369,117 @@ function escapeHtml(text) {
     return div.innerHTML;
 }
 
+if (typeof marked !== 'undefined' && typeof marked.setOptions === 'function') {
+    marked.setOptions({ gfm: true, breaks: true });
+}
+
+function normalizeMarkdownFences(text) {
+    if (!text || (!text.includes('```') && !text.includes('~~~'))) return text;
+
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+
+    let inCode = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let codeLang = '';
+
+    const escapeRe = (ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+    for (const line of lines) {
+        if (!inCode) {
+            const openMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/);
+            if (openMatch) {
+                const char = openMatch[1][0];
+                const info = openMatch[2];
+                if (char !== '`' || !info.includes('`')) {
+                    inCode = true;
+                    fenceChar = char;
+                    fenceLen = openMatch[1].length;
+                    const firstToken = info.trim().split(/\s+/)[0] || '';
+                    codeLang = firstToken.toLowerCase();
+                }
+                out.push(line);
+                continue;
+            }
+
+            const attachedOpenMatch = line.match(/^([^`\n]*\S)[ \t]*(`{3,})([a-zA-Z0-9_+#.-]+)[ \t]*$/);
+            if (attachedOpenMatch) {
+                out.push(attachedOpenMatch[1]);
+                out.push(attachedOpenMatch[2] + attachedOpenMatch[3]);
+                inCode = true;
+                fenceChar = '`';
+                fenceLen = attachedOpenMatch[2].length;
+                codeLang = attachedOpenMatch[3].toLowerCase();
+                continue;
+            }
+
+            out.push(line);
+            continue;
+        }
+
+        const q = escapeRe(fenceChar);
+        const closeExact = new RegExp(`^[ ]{0,3}${q}{${fenceLen},}[ \\t]*$`);
+        if (closeExact.test(line)) {
+            out.push(line);
+            inCode = false;
+            fenceChar = '';
+            fenceLen = 0;
+            codeLang = '';
+            continue;
+        }
+
+        const closeAtEnd = new RegExp(`^(.*\\S)[ \\t]*(${q}{${fenceLen},})[ \\t]*$`);
+        const endMatch = line.match(closeAtEnd);
+        if (endMatch) {
+            out.push(endMatch[1]);
+            out.push(endMatch[2]);
+            inCode = false;
+            fenceChar = '';
+            fenceLen = 0;
+            codeLang = '';
+            continue;
+        }
+
+        if (codeLang !== 'markdown' && codeLang !== 'md') {
+            const closeAtStart = new RegExp(`^[ ]{0,3}(${q}{${fenceLen},})([ \\t]*\\S.*)$`);
+            const startMatch = line.match(closeAtStart);
+            const hasMoreFence = new RegExp(`${q}{${fenceLen},}`);
+            if (startMatch && !hasMoreFence.test(startMatch[2])) {
+                out.push(startMatch[1]);
+                out.push(startMatch[2].trimStart());
+                inCode = false;
+                fenceChar = '';
+                fenceLen = 0;
+                codeLang = '';
+                continue;
+            }
+        }
+
+        out.push(line);
+    }
+
+    return out.join('\n');
+}
+
+function sanitizeModelText(text) {
+    if (!text) return '';
+    const cleaned = String(text)
+        .replace(/\r\n/g, '\n')
+        .replace(/([ \t])\uFFFD+[\uFE0F\u200D]*[ \t]+/g, '$1')
+        .replace(/(^|\n)\uFFFD+[\uFE0F\u200D]*[ \t]*/g, '$1')
+        .replace(/\uFFFD+[\uFE0F\u200D]*/g, '')
+        .replace(/(^|[\s#*\->])\uFE0F+/gm, '$1');
+    return normalizeMarkdownFences(cleaned);
+}
+
 function renderMarkdown(text) {
-    return DOMPurify.sanitize(marked.parse(text));
+    return DOMPurify.sanitize(marked.parse(sanitizeModelText(text || '')));
+}
+
+function isNearBottom(el, threshold = 140) {
+    if (!el) return true;
+    return (el.scrollHeight - el.scrollTop - el.clientHeight) < threshold;
 }
 
 function autoResize(textarea) {
@@ -568,11 +677,16 @@ function toggleThought(headerEl) {
     container.classList.toggle('is-collapsed');
 }
 
-function applyCodeBlockFeatures(container) {
+function enhanceMarkdownContent(container) {
+    if (!container) return;
+
+    // 1. Destaque de sintaxe e botão de copiar em blocos de código
     container.querySelectorAll('pre').forEach((pre) => {
         const code = pre.querySelector('code');
         if (code && !pre.parentElement.classList.contains('code-wrapper')) {
-            hljs.highlightElement(code);
+            if (typeof hljs !== 'undefined') {
+                hljs.highlightElement(code);
+            }
 
             let lang = 'código';
             code.classList.forEach(cls => {
@@ -605,6 +719,48 @@ function applyCodeBlockFeatures(container) {
             wrapper.appendChild(pre);
         }
     });
+
+    // 2. Envolve tabelas em container com rolagem horizontal
+    container.querySelectorAll('table').forEach((table) => {
+        if (!table.parentElement || !table.parentElement.classList.contains('table-wrapper')) {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'table-wrapper';
+            table.parentNode.insertBefore(wrapper, table);
+            wrapper.appendChild(table);
+        }
+    });
+
+    // 3. Links abrem em nova aba com proteção
+    container.querySelectorAll('a').forEach((link) => {
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+    });
+}
+
+function applyCodeBlockFeatures(container) {
+    enhanceMarkdownContent(container);
+}
+
+function renderTruncationNoticeHtml(metrics) {
+    if (!metrics) return '';
+    let m = metrics;
+    if (typeof m === 'string') {
+        try { m = JSON.parse(m); } catch (e) { return ''; }
+    }
+    if (!m || m.finish_reason !== 'length') return '';
+    return `
+        <div class="truncation-notice">
+            <span class="truncation-text"><i class="fa-solid fa-triangle-exclamation"></i> Resposta interrompida pelo limite de tokens do modelo.</span>
+            <button type="button" class="continue-response-btn" onclick="continueTruncatedResponse()">Continuar resposta</button>
+        </div>`;
+}
+
+function continueTruncatedResponse() {
+    if (currentAbortController) return;
+    const input = document.getElementById('msg-input');
+    if (!input) return;
+    input.value = 'Continue exatamente de onde parou, mantendo a mesma formatação e sem repetir o que já foi escrito.';
+    enviar();
 }
 
 function renderMetricsHtml(metrics, isLive = false, liveData = null) {
@@ -842,7 +998,8 @@ function addMessage(role, content, isStreaming = false, metrics = null, attachme
     msgDiv.innerHTML = '';
     
     const parsed = parseThoughtAndContent(content);
-    msgDiv.dataset.rawContent = parsed.content || (parsed.hasThought ? '' : content);
+    const cleanedMainContent = sanitizeModelText(parsed.content || (parsed.hasThought ? '' : content));
+    msgDiv.dataset.rawContent = cleanedMainContent;
 
     if (parsed.hasThought && parsed.thought) {
         const thoughtContainer = document.createElement('div');
@@ -859,14 +1016,23 @@ function addMessage(role, content, isStreaming = false, metrics = null, attachme
                 <div class="thought-content">${renderMarkdown(parsed.thought)}</div>
             </div>`;
         msgDiv.appendChild(thoughtContainer);
+        enhanceMarkdownContent(thoughtContainer.querySelector('.thought-content'));
     }
 
     const bubble = document.createElement('div');
     bubble.className = 'bubble';
-    bubble.innerHTML = renderMarkdown(parsed.content || (parsed.hasThought ? '' : content));
+    bubble.innerHTML = renderMarkdown(cleanedMainContent);
     msgDiv.appendChild(bubble);
 
-    applyCodeBlockFeatures(msgDiv);
+    enhanceMarkdownContent(bubble);
+
+    const truncationHtml = renderTruncationNoticeHtml(metrics);
+    if (truncationHtml) {
+        const truncWrap = document.createElement('div');
+        truncWrap.className = 'truncation-notice-wrap';
+        truncWrap.innerHTML = truncationHtml;
+        msgDiv.appendChild(truncWrap);
+    }
 
     const metricsWrap = document.createElement('div');
     metricsWrap.className = 'message-metrics-wrap';
@@ -980,12 +1146,13 @@ async function enviar() {
     let streamTokens = 0;
     let finalOpenAiMetrics = null;
     let finalOllamaMetrics = null;
+    let finalFinishReason = null;
 
     let aiMsgDiv = addMessage('assistant', "", true);
     let isStreamActive = true;
     let timeoutReached = false;
 
-    // Renderizador fluido sincronizado com a velocidade dos tokens
+    // Renderizador fluido sincronizado com a velocidade dos tokens (sem cortar surrogate pairs UTF-16)
     const typewriterInterval = setInterval(() => {
         if (!isStreamActive && displayedContent.length >= renderTargetContent.length) {
             clearInterval(typewriterInterval);
@@ -994,17 +1161,25 @@ async function enviar() {
         if (displayedContent.length < renderTargetContent.length) {
             const diff = renderTargetContent.length - displayedContent.length;
             const step = diff > 60 ? Math.ceil(diff / 3) : (diff > 15 ? Math.ceil(diff / 4) : (diff > 4 ? 2 : 1));
-            displayedContent = renderTargetContent.slice(0, displayedContent.length + step);
+            let nextLen = Math.min(renderTargetContent.length, displayedContent.length + step);
+            if (nextLen < renderTargetContent.length) {
+                const code = renderTargetContent.charCodeAt(nextLen - 1);
+                if (code >= 0xD800 && code <= 0xDBFF) {
+                    nextLen++;
+                }
+            }
+            displayedContent = renderTargetContent.slice(0, nextLen);
 
+            const chatBox = document.getElementById('chat-messages');
+            const shouldScroll = isNearBottom(chatBox);
             const bubble = aiMsgDiv.querySelector('.bubble');
             if (bubble) {
                 bubble.innerHTML = renderMarkdown(displayedContent);
-                applyCodeBlockFeatures(aiMsgDiv);
+                enhanceMarkdownContent(bubble);
             }
-            const chatBox = document.getElementById('chat-messages');
-            if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+            if (chatBox && shouldScroll) chatBox.scrollTop = chatBox.scrollHeight;
         }
-    }, 12);
+    }, 24);
 
     const liveStatsInterval = setInterval(() => {
         if (!isStreamActive) {
@@ -1123,6 +1298,11 @@ async function enviar() {
                         }
 
                         // 1. Processa formato OpenAI / v1 (choices[0].delta)
+                        if (json.choices && json.choices.length > 0) {
+                            if (json.choices[0].finish_reason) {
+                                finalFinishReason = json.choices[0].finish_reason;
+                            }
+                        }
                         if (json.choices && json.choices.length > 0 && json.choices[0].delta) {
                             const delta = json.choices[0].delta;
                             
@@ -1241,6 +1421,9 @@ async function enviar() {
                         if (json.usage) {
                             finalOpenAiMetrics = json.usage;
                         }
+                        if (json.finish_reason) {
+                            finalFinishReason = json.finish_reason;
+                        }
 
                         // 3. Compatibilidade retroativa com formato Ollama legado
                         if (json.message) {
@@ -1276,6 +1459,9 @@ async function enviar() {
                             }
                         }
 
+                        if (json.done_reason) {
+                            finalFinishReason = json.done_reason;
+                        }
                         if (json.done) {
                             finalOllamaMetrics = json;
                         }
@@ -1335,14 +1521,16 @@ async function enviar() {
 
             const bubble = aiMsgDiv.querySelector('.bubble');
             if (bubble && fullAiContent !== "") {
-                aiMsgDiv.dataset.rawContent = fullAiContent;
-                bubble.innerHTML = renderMarkdown(fullAiContent);
-                applyCodeBlockFeatures(aiMsgDiv);
+                const cleanedFinalContent = sanitizeModelText(fullAiContent);
+                aiMsgDiv.dataset.rawContent = cleanedFinalContent;
+                bubble.innerHTML = renderMarkdown(cleanedFinalContent);
+                enhanceMarkdownContent(bubble);
             }
 
             const thoughtContent = aiMsgDiv.querySelector('.thought-content');
             if (thoughtContent && fullAiThinking !== "") {
                 thoughtContent.innerHTML = renderMarkdown(fullAiThinking);
+                enhanceMarkdownContent(thoughtContent);
             }
 
             // Consolidação final das métricas
@@ -1360,7 +1548,8 @@ async function enviar() {
                     eval_count: evalCount,
                     prompt_eval_count: promptCount,
                     tok_per_sec: tokPerSec,
-                    total_sec: totalDurationSec
+                    total_sec: totalDurationSec,
+                    finish_reason: finalFinishReason
                 };
             } else if (finalOllamaMetrics && finalOllamaMetrics.eval_count) {
                 const evalCount = finalOllamaMetrics.eval_count;
@@ -1377,7 +1566,8 @@ async function enviar() {
                     total_sec: totalSec,
                     prompt_eval_count: finalOllamaMetrics.prompt_eval_count || 0,
                     prompt_eval_duration: finalOllamaMetrics.prompt_eval_duration || 0,
-                    load_duration: finalOllamaMetrics.load_duration || 0
+                    load_duration: finalOllamaMetrics.load_duration || 0,
+                    finish_reason: finalFinishReason || finalOllamaMetrics.done_reason || null
                 };
             } else {
                 const totalDurationSec = ((now - streamStartTime) / 1000).toFixed(1);
@@ -1387,11 +1577,23 @@ async function enviar() {
                 consolidatedMetrics = {
                     eval_count: streamTokens,
                     tok_per_sec: tokPerSec,
-                    total_sec: totalDurationSec
+                    total_sec: totalDurationSec,
+                    finish_reason: finalFinishReason
                 };
             }
 
             const metricsWrap = aiMsgDiv.querySelector('.message-metrics-wrap');
+            const truncationHtml = renderTruncationNoticeHtml(consolidatedMetrics);
+            if (truncationHtml && !aiMsgDiv.querySelector('.truncation-notice-wrap')) {
+                const truncWrap = document.createElement('div');
+                truncWrap.className = 'truncation-notice-wrap';
+                truncWrap.innerHTML = truncationHtml;
+                if (metricsWrap) {
+                    aiMsgDiv.insertBefore(truncWrap, metricsWrap);
+                } else {
+                    aiMsgDiv.appendChild(truncWrap);
+                }
+            }
             if (metricsWrap) {
                 metricsWrap.innerHTML = renderMetricsHtml(consolidatedMetrics);
             }

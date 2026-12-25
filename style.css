@@ -201,7 +201,231 @@ body {
     background-color: var(--ai-msg-bg);
     width: 100%;
     overflow-x: hidden;
+    overflow-wrap: break-word;
     /* Garante que a bolha em si não transborde */
+}
+
+/* ==========================================================
+   Markdown Typography (Assistant Responses)
+   ========================================================== */
+.ai .bubble p,
+.assistant .bubble p {
+    margin: 0.75em 0;
+    line-height: 1.65;
+}
+
+.ai .bubble > :first-child,
+.assistant .bubble > :first-child {
+    margin-top: 0;
+}
+
+.ai .bubble > :last-child,
+.assistant .bubble > :last-child {
+    margin-bottom: 0;
+}
+
+.ai .bubble h1,
+.assistant .bubble h1,
+.ai .bubble h2,
+.assistant .bubble h2,
+.ai .bubble h3,
+.assistant .bubble h3,
+.ai .bubble h4,
+.assistant .bubble h4,
+.ai .bubble h5,
+.assistant .bubble h5,
+.ai .bubble h6,
+.assistant .bubble h6 {
+    color: #f0f6fc;
+    font-weight: 600;
+    line-height: 1.35;
+    margin: 1.25em 0 0.5em;
+}
+
+.ai .bubble h1,
+.assistant .bubble h1 {
+    font-size: 1.45em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.ai .bubble h2,
+.assistant .bubble h2 {
+    font-size: 1.25em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid rgba(48, 54, 61, 0.75);
+}
+
+.ai .bubble h3,
+.assistant .bubble h3 {
+    font-size: 1.1em;
+}
+
+.ai .bubble h4,
+.assistant .bubble h4,
+.ai .bubble h5,
+.assistant .bubble h5,
+.ai .bubble h6,
+.assistant .bubble h6 {
+    font-size: 1em;
+}
+
+.ai .bubble ul,
+.assistant .bubble ul,
+.ai .bubble ol,
+.assistant .bubble ol {
+    margin: 0.65em 0;
+    padding-left: 1.6em;
+}
+
+.ai .bubble ul,
+.assistant .bubble ul {
+    list-style-type: disc;
+}
+
+.ai .bubble ul ul,
+.assistant .bubble ul ul {
+    list-style-type: circle;
+    margin: 0.25em 0;
+}
+
+.ai .bubble ul ul ul,
+.assistant .bubble ul ul ul {
+    list-style-type: square;
+}
+
+.ai .bubble ol,
+.assistant .bubble ol {
+    list-style-type: decimal;
+}
+
+.ai .bubble ol ol,
+.assistant .bubble ol ol,
+.ai .bubble ul ol,
+.assistant .bubble ul ol,
+.ai .bubble ol ul,
+.assistant .bubble ol ul {
+    margin: 0.25em 0;
+}
+
+.ai .bubble li,
+.assistant .bubble li {
+    margin: 0.35em 0;
+    line-height: 1.6;
+}
+
+.ai .bubble li > p,
+.assistant .bubble li > p {
+    margin: 0.25em 0;
+}
+
+.ai .bubble strong,
+.assistant .bubble strong,
+.ai .bubble b,
+.assistant .bubble b {
+    color: #f0f6fc;
+    font-weight: 600;
+}
+
+.ai .bubble :not(pre) > code,
+.assistant .bubble :not(pre) > code {
+    background: rgba(110, 118, 129, 0.22);
+    border: 1px solid rgba(48, 54, 61, 0.85);
+    border-radius: 5px;
+    padding: 0.12em 0.38em;
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 0.88em;
+    color: #e6edf3;
+    word-break: break-word;
+}
+
+.ai .bubble a,
+.assistant .bubble a {
+    color: #58a6ff;
+    text-decoration: none;
+}
+
+.ai .bubble a:hover,
+.assistant .bubble a:hover {
+    text-decoration: underline;
+}
+
+.ai .bubble blockquote,
+.assistant .bubble blockquote {
+    margin: 0.9em 0;
+    padding: 0.55em 1em;
+    border-left: 3px solid var(--accent-color);
+    background: rgba(47, 129, 247, 0.08);
+    border-radius: 0 6px 6px 0;
+    color: #b1bac4;
+}
+
+.ai .bubble blockquote > :first-child,
+.assistant .bubble blockquote > :first-child {
+    margin-top: 0;
+}
+
+.ai .bubble blockquote > :last-child,
+.assistant .bubble blockquote > :last-child {
+    margin-bottom: 0;
+}
+
+.ai .bubble hr,
+.assistant .bubble hr {
+    border: none;
+    border-top: 1px solid var(--border-color);
+    margin: 1.25em 0;
+}
+
+.table-wrapper {
+    width: 100%;
+    overflow-x: auto;
+    margin: 1em 0;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+
+.table-wrapper table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.92em;
+    line-height: 1.5;
+}
+
+.table-wrapper thead {
+    background: #161b22;
+}
+
+.table-wrapper th,
+.table-wrapper td {
+    padding: 9px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border-color);
+    border-right: 1px solid rgba(48, 54, 61, 0.65);
+    vertical-align: top;
+}
+
+.table-wrapper th:last-child,
+.table-wrapper td:last-child {
+    border-right: none;
+}
+
+.table-wrapper tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.table-wrapper th {
+    color: #f0f6fc;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.table-wrapper tbody tr:nth-child(even) {
+    background: rgba(255, 255, 255, 0.02);
+}
+
+.table-wrapper tbody tr:hover {
+    background: rgba(88, 166, 255, 0.06);
 }
 
 .code-wrapper {
@@ -704,19 +928,131 @@ body {
 
 .thought-content {
     font-size: 0.88rem;
-    line-height: 1.6;
+    line-height: 1.55;
     color: #9aa2af;
     padding-left: 12px;
-    white-space: pre-wrap;
+    overflow-wrap: break-word;
     word-break: break-word;
 }
 
-.thought-content p {
-    margin-bottom: 8px;
+.thought-content > :first-child {
+    margin-top: 0;
 }
 
-.thought-content p:last-child {
+.thought-content > :last-child {
     margin-bottom: 0;
+}
+
+.thought-content p {
+    margin: 0.45em 0;
+}
+
+.thought-content h1,
+.thought-content h2,
+.thought-content h3,
+.thought-content h4,
+.thought-content h5,
+.thought-content h6 {
+    color: #c9d1d9;
+    font-size: 0.94em;
+    font-weight: 600;
+    margin: 0.7em 0 0.3em;
+}
+
+.thought-content ul,
+.thought-content ol {
+    margin: 0.4em 0;
+    padding-left: 1.45em;
+}
+
+.thought-content ul {
+    list-style-type: disc;
+}
+
+.thought-content ol {
+    list-style-type: decimal;
+}
+
+.thought-content li {
+    margin: 0.2em 0;
+}
+
+.thought-content li > p {
+    margin: 0.15em 0;
+}
+
+.thought-content strong,
+.thought-content b {
+    color: #c9d1d9;
+    font-weight: 600;
+}
+
+.thought-content :not(pre) > code {
+    background: rgba(110, 118, 129, 0.2);
+    border: 1px solid rgba(48, 54, 61, 0.75);
+    border-radius: 4px;
+    padding: 0.08em 0.3em;
+    font-family: 'Consolas', 'Monaco', monospace;
+    font-size: 0.86em;
+    color: #c9d1d9;
+}
+
+.thought-content blockquote {
+    margin: 0.5em 0;
+    padding: 0.35em 0.8em;
+    border-left: 2px solid rgba(88, 166, 255, 0.45);
+    color: #8b949e;
+}
+
+.thought-content .table-wrapper {
+    margin: 0.6em 0;
+}
+
+/* ==========================================================
+   Truncation Notice & Continue Button
+   ========================================================== */
+.truncation-notice-wrap {
+    width: 100%;
+    margin-top: 6px;
+}
+
+.truncation-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 9px 14px;
+    border-radius: 8px;
+    background: rgba(210, 153, 34, 0.12);
+    border: 1px solid rgba(210, 153, 34, 0.4);
+    color: #e3b341;
+    font-size: 0.84rem;
+}
+
+.truncation-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.continue-response-btn {
+    background: rgba(210, 153, 34, 0.18);
+    border: 1px solid rgba(210, 153, 34, 0.55);
+    color: #f2cc60;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+
+.continue-response-btn:hover {
+    background: rgba(210, 153, 34, 0.3);
+    border-color: #f2cc60;
+    color: #fff;
 }
 
 /* ==========================================================

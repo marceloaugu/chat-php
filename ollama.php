@@ -79,7 +79,7 @@ function ollama_convert_message(array $message): array {
 /**
  * Monta o payload de /api/chat. $think: true/false envia o parâmetro; null omite.
  */
-function ollama_build_payload(string $model, array $messages, ?bool $think, string $numGpu, string $numCtx): array {
+function ollama_build_payload(string $model, array $messages, ?bool $think, string $numGpu, string $numCtx, int $maxTokens = 0): array {
     $data = [
         'model' => $model,
         'messages' => array_map('ollama_convert_message', $messages),
@@ -92,6 +92,9 @@ function ollama_build_payload(string $model, array $messages, ?bool $think, stri
     }
     if ($numCtx !== '') {
         $options['num_ctx'] = (int)$numCtx;
+    }
+    if ($maxTokens > 0) {
+        $options['num_predict'] = $maxTokens;
     }
     if (!empty($options)) {
         $data['options'] = $options;
@@ -142,6 +145,7 @@ function ollama_metrics(array $json): array {
         'load_duration' => $json['load_duration'] ?? 0,
         'total_duration' => $totalDuration,
         'total_sec' => round($totalDuration / 1e9, 2),
-        'tok_per_sec' => ($evalDuration > 0) ? round($evalCount / ($evalDuration / 1e9), 1) : 0
+        'tok_per_sec' => ($evalDuration > 0) ? round($evalCount / ($evalDuration / 1e9), 1) : 0,
+        'finish_reason' => (isset($json['done_reason']) && $json['done_reason'] !== '') ? (string)$json['done_reason'] : null
     ];
 }
