@@ -381,9 +381,20 @@ $flushRemainingBuffer = function() use (&$buffer, $processLine) {
 
 // Executa a requisição com streaming. Retorna null em caso de sucesso ou a mensagem de erro.
 $executeStream = function($requestData) use (
-    $url, $headers, $is_ollama, $api_label, $processChunk, $flushRemainingBuffer, &$stream_error
+    $url, $headers, $api_label, $api_timeout, $processChunk, $flushRemainingBuffer, &$stream_error
 ) {
     $stream_error = null;
+    $timeout_message = "o modelo ficou $api_timeout segundos sem enviar dados. "
+        . "Arquivos longos demoram mais para serem lidos: aumente API_TIMEOUT no .env, envie um arquivo menor ou use um modelo mais leve.";
+    // Comentário SSE periódico: evita que Apache/Nginx encerrem a conexão enquanto o modelo lê o arquivo
+    $last_ping = microtime(true);
+    $keepAlive = function() use (&$last_ping) {
+        if (microtime(true) - $last_ping >= 10) {
+            $last_ping = microtime(true);
+            echo ": aguardando\n\n";
+            flush();
+        }
+    };
     $payload = json_encode($requestData, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     if ($payload === false) {
         return "Falha ao codificar requisição: " . json_last_error_msg();
@@ -396,7 +407,15 @@ $executeStream = function($requestData) use (
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-        curl_setopt($ch, CURLOPT_TIMEOUT, $is_ollama ? 300 : 180);
+        // Limite por inatividade (menos de 1 byte/s), e não pela duração total da resposta
+        curl_setopt($ch, CURLOPT_TIMEOUT, 0);
+        curl_setopt($ch, CURLOPT_LOW_SPEED_LIMIT, 1);
+        curl_setopt($ch, CURLOPT_LOW_SPEED_TIME, $api_timeout);
+        curl_setopt($ch, CURLOPT_NOPROGRESS, false);
+        curl_setopt($ch, CURLOPT_PROGRESSFUNCTION, function() use ($keepAlive) {
+            $keepAlive();
+            return 0;
+        });
         curl_setopt($ch, CURLOPT_TCP_NODELAY, 1);
         curl_setopt($ch, CURLOPT_BUFFERSIZE, 128);
 
@@ -410,7 +429,9 @@ $executeStream = function($requestData) use (
         $flushRemainingBuffer();
 
         if ($exec_result === false || $httpCode >= 400) {
-            $error = $stream_error ?? curl_error($ch);
+            $error = $stream_error ?? (curl_errno($ch) === CURLE_OPERATION_TIMEDOUT && curl_getinfo($ch, CURLINFO_PRETRANSFER_TIME) > 0
+                ? $timeout_message
+                : curl_error($ch));
             if ($httpCode >= 400 && empty($error)) {
                 $error = "HTTP $httpCode retornado pela API $api_label";
             }
@@ -438,7 +459,6 @@ $executeStream = function($requestData) use (
         if (!$fp) {
             $error = "não foi possível conectar em $url: $errstr ($errno)";
         } else {
-            stream_set_timeout($fp, 300);
             if (function_exists('stream_set_read_buffer')) {
                 @stream_set_read_buffer($fp, 0);
             }
@@ -463,10 +483,32 @@ $executeStream = function($requestData) use (
                 $totalWritten += $written;
             }
 
+            // Espera a próxima linha sem bloquear por muito tempo; retorna false ao esgotar API_TIMEOUT
+            $timed_out = false;
+            stream_set_timeout($fp, 5);
+            $readLine = function() use ($fp, $api_timeout, $keepAlive, &$timed_out) {
+                $waiting_since = microtime(true);
+                $partial = '';
+                while (true) {
+                    $piece = fgets($fp, 1024);
+                    if ($piece !== false) {
+                        $partial .= $piece;
+                        if (substr($piece, -1) === "\n" || strlen($piece) >= 1023) return $partial;
+                        $waiting_since = microtime(true);
+                    }
+                    if (feof($fp)) return $partial !== '' ? $partial : false;
+                    if (microtime(true) - $waiting_since >= $api_timeout) {
+                        $timed_out = true;
+                        return false;
+                    }
+                    $keepAlive();
+                }
+            };
+
             // Lê cabeçalhos HTTP da resposta
             $httpCode = 0;
             while (!feof($fp)) {
-                $hdrLine = fgets($fp, 1024);
+                $hdrLine = $readLine();
                 if ($hdrLine === false) break;
                 if (preg_match('#^HTTP/\S+\s+(\d{3})#', $hdrLine, $m)) {
                     $httpCode = (int)$m[1];
@@ -478,8 +520,8 @@ $executeStream = function($requestData) use (
 
             // Lê o corpo linha por linha em tempo real
             $rawErrorBody = '';
-            while (!feof($fp)) {
-                $line = fgets($fp, 1024);
+            while (!$timed_out && !feof($fp)) {
+                $line = $readLine();
                 if ($line === false) break;
                 if ($httpCode >= 400) {
                     $rawErrorBody .= $line;
@@ -490,7 +532,9 @@ $executeStream = function($requestData) use (
             $flushRemainingBuffer();
             fclose($fp);
 
-            if ($httpCode >= 400) {
+            if ($timed_out) {
+                $error = $timeout_message;
+            } elseif ($httpCode >= 400) {
                 $decodedErr = json_decode($rawErrorBody, true);
                 $errMsg = $decodedErr['error']['message'] ?? $decodedErr['error'] ?? ("HTTP $httpCode retornado pela API");
                 $error = is_string($errMsg) ? $errMsg : json_encode($errMsg);

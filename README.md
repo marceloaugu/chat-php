@@ -157,6 +157,7 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 | `OLLAMA_HOST` | *(modo `ollama`)* Endereço do servidor Ollama, sem `/v1` | `http://127.0.0.1:11434` | `http://127.0.0.1:11434` |
 | `OLLAMA_NUM_GPU` | *(modo `ollama`)* Camadas enviadas à GPU | *(o Ollama decide)* | `99` |
 | `OLLAMA_NUM_CTX` | *(modo `ollama`)* Tamanho do contexto em tokens. Aumente se anexos longos forem cortados | *(o Ollama decide)* | `16384` |
+| `API_TIMEOUT` | Segundos sem receber dados do modelo antes de desistir (não limita a duração total da resposta) | `900` | `1800` |
 | `DB_HOST` | Host do banco de dados MySQL/MariaDB | `localhost` | `localhost` |
 | `DB_NAME` | Nome do banco de dados da aplicação | `chat_app` | `chat_app` |
 | `DB_USER` | Usuário do banco de dados | `ubuntu` | Seu usuário MySQL/MariaDB |
@@ -338,6 +339,8 @@ Ao final do stream, `chat.php` persiste no banco de dados o raciocínio encapsul
   * Se a aplicação PHP estiver rodando dentro de um container Docker e o servidor de inferência estiver no host, utilize `http://host.docker.internal:<porta>` (com `/v1` no modo `openai`) em vez de `127.0.0.1`.
 * **Erro `Erro ao conectar ou configurar o banco de dados`:**
   * Confirme se o serviço MySQL/MariaDB está ativo e se as credenciais `DB_HOST`, `DB_USER` e `DB_PASS` no arquivo `.env` estão corretas.
+* **Erro de tempo esgotado ao enviar um arquivo:**
+  * O modelo precisa ler o arquivo inteiro antes do primeiro token (até 60.000 caracteres por anexo), o que pode levar vários minutos sem GPU. Aumente `API_TIMEOUT` no `.env`, envie um arquivo menor ou use um modelo mais leve.
 * **Streaming não aparece token a token (resposta chega toda de uma vez):**
   * Verifique se há proxy reverso (Nginx/Cloudflare) ou buffer de saída do PHP/Apache retendo pacotes. O arquivo `chat.php` já define `zlib.output_compression=Off`, `output_buffering=Off`, `X-Accel-Buffering: no` e envia 2 KB de padding inicial SSE.
 * **Botão `Raciocínio ON/OFF` não aparece para um modelo customizado:**

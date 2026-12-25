@@ -31,6 +31,13 @@ if (!in_array($api_type, ['openai', 'ollama'], true)) {
     $api_config_error = "API_TYPE inválido: \"$api_type\". Use \"openai\" ou \"ollama\".";
 }
 
+// Segundos sem receber nenhum dado do modelo antes de desistir. Não limita a duração total da resposta.
+// Arquivos longos podem levar vários minutos até o primeiro token, principalmente sem GPU.
+$api_timeout = (int)($_ENV['API_TIMEOUT'] ?? getenv('API_TIMEOUT') ?: 0);
+if ($api_timeout <= 0) {
+    $api_timeout = 900;
+}
+
 // Configurações da API OpenAI (ou endpoint compatível padrão /v1) — usadas quando API_TYPE=openai
 $openai_api_key = $_ENV['OPENAI_API_KEY'] ?? getenv('OPENAI_API_KEY') ?: 'ollama';
 $openai_base_url = $_ENV['OPENAI_BASE_URL'] ?? getenv('OPENAI_BASE_URL') ?: 'http://127.0.0.1:11434/v1';
