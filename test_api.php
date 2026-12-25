@@ -4,18 +4,21 @@ require 'db.php';
 
 header('Content-Type: text/plain; charset=utf-8');
 
-$url = "$openai_base_url/models";
+$is_ollama = ($api_type === 'ollama');
+$url = $is_ollama ? "$ollama_host/api/tags" : "$openai_base_url/models";
+$bearer = $is_ollama ? '' : $openai_api_key;
 $has_curl = function_exists('curl_init');
 
-echo "OPENAI_BASE_URL: " . $openai_base_url . "\n";
+echo "API_TYPE: " . $api_type . "\n";
+echo ($is_ollama ? "OLLAMA_HOST: $ollama_host" : "OPENAI_BASE_URL: $openai_base_url") . "\n";
 echo "URL testada: " . $url . "\n";
 echo "Extensao cURL ativa no PHP: " . ($has_curl ? "SIM" : "NAO (usando fallback nativo stream HTTP)") . "\n";
 
 if ($has_curl) {
     $ch = curl_init($url);
     $headers = ['Content-Type: application/json'];
-    if (!empty($openai_api_key)) {
-        $headers[] = 'Authorization: Bearer ' . $openai_api_key;
+    if (!empty($bearer)) {
+        $headers[] = 'Authorization: Bearer ' . $bearer;
     }
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
@@ -30,8 +33,8 @@ if ($has_curl) {
     curl_close($ch);
 } else {
     $headerLines = "Accept: application/json\r\n";
-    if (!empty($openai_api_key)) {
-        $headerLines .= "Authorization: Bearer " . $openai_api_key . "\r\n";
+    if (!empty($bearer)) {
+        $headerLines .= "Authorization: Bearer " . $bearer . "\r\n";
     }
     $ctx = stream_context_create([
         'http' => [

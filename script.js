@@ -1,3 +1,8 @@
+// Tipo de API definido no servidor (API_TYPE no .env): 'openai' ou 'ollama'
+const IS_OLLAMA = window.CHAT_API_TYPE === 'ollama';
+// Cada tipo de API guarda o seu último modelo escolhido
+const SELECTED_MODEL_KEY = IS_OLLAMA ? 'selectedModelOllama' : 'selectedModel';
+
 let currentConversationId = null;
 let currentAbortController = null;
 let currentTypewriterTask = null;
@@ -5,7 +10,240 @@ let installedModelsGlobal = [];
 let serverModelsMeta = {};
 let reasoningEnabled = localStorage.getItem('reasoningEnabled') !== 'false'; // Padrão: ativado
 
-const TARGET_MODELS = [
+// Estado e configurações de anexos
+const MAX_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
+const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const ALLOWED_DOC_EXTS = ['pdf', 'docx', 'xlsx', 'pptx', 'odt'];
+const ALLOWED_TEXT_EXTS = [
+    'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'yaml', 'yml',
+    'log', 'ini', 'conf', 'cfg', 'sql', 'html', 'htm', 'css', 'scss',
+    'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'php', 'py', 'java',
+    'c', 'h', 'cpp', 'hpp', 'cs', 'go', 'rs', 'rb', 'sh', 'bash',
+    'bat', 'cmd', 'ps1', 'toml', 'env', 'diff', 'patch', 'r', 'swift', 'kt', 'lua', 'pl'
+];
+let pendingAttachments = [];
+let activeMessageObjectUrls = [];
+let attachmentToastTimer = null;
+let dragDepth = 0;
+
+function formatFileSize(bytes) {
+    const b = Number(bytes) || 0;
+    if (b < 1024) return `${b} B`;
+    if (b < 1048576) return `${(b / 1024).toFixed(1).replace('.', ',')} KB`;
+    return `${(b / 1048576).toFixed(1).replace('.', ',')} MB`;
+}
+
+function getFileExtension(filename) {
+    if (!filename || typeof filename !== 'string') return '';
+    const idx = filename.lastIndexOf('.');
+    return idx >= 0 ? filename.slice(idx + 1).toLowerCase() : '';
+}
+
+function getFileIconClass(filename, mimeType) {
+    const ext = getFileExtension(filename);
+    const mime = (mimeType || '').toLowerCase();
+    if (ALLOWED_IMAGE_MIMES.includes(mime) || ALLOWED_IMAGE_EXTS.includes(ext)) return 'fa-regular fa-file-image';
+    if (ext === 'pdf' || mime === 'application/pdf') return 'fa-regular fa-file-pdf';
+    if (ext === 'docx' || ext === 'odt') return 'fa-regular fa-file-word';
+    if (ext === 'xlsx' || ext === 'csv' || ext === 'tsv') return 'fa-regular fa-file-excel';
+    if (ext === 'pptx') return 'fa-regular fa-file-powerpoint';
+    if (['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'php', 'py', 'java', 'c', 'h', 'cpp', 'hpp', 'cs', 'go', 'rs', 'rb', 'sh', 'bash', 'bat', 'cmd', 'ps1', 'html', 'htm', 'css', 'scss', 'sql', 'json', 'jsonl', 'xml', 'yaml', 'yml', 'toml', 'r', 'swift', 'kt', 'lua', 'pl'].includes(ext)) {
+        return 'fa-regular fa-file-code';
+    }
+    return 'fa-regular fa-file-lines';
+}
+
+function isAllowedAttachmentFile(file) {
+    const ext = getFileExtension(file.name);
+    if (ext === 'svg') {
+        return { ok: false, reason: `Arquivos SVG não são permitidos por segurança ("${file.name}").` };
+    }
+    if (ALLOWED_IMAGE_EXTS.includes(ext)) {
+        if (file.type && !ALLOWED_IMAGE_MIMES.includes(file.type.toLowerCase())) {
+            return { ok: false, reason: `Formato de imagem inválido: "${file.name}".` };
+        }
+        return { ok: true, type: 'image' };
+    }
+    if (ALLOWED_DOC_EXTS.includes(ext)) {
+        return { ok: true, type: 'document' };
+    }
+    if (ALLOWED_TEXT_EXTS.includes(ext)) {
+        return { ok: true, type: 'text' };
+    }
+    return {
+        ok: false,
+        reason: `Tipo de arquivo não suportado: "${file.name}".`
+    };
+}
+
+function showAttachmentNotice(message) {
+    const toast = document.getElementById('attachment-toast');
+    if (!toast) {
+        alert(message);
+        return;
+    }
+    toast.textContent = message;
+    toast.classList.add('visible');
+    if (attachmentToastTimer) clearTimeout(attachmentToastTimer);
+    attachmentToastTimer = setTimeout(() => {
+        toast.classList.remove('visible');
+    }, 4000);
+}
+
+function revokeActiveMessageObjectUrls() {
+    activeMessageObjectUrls.forEach(url => {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+    });
+    activeMessageObjectUrls = [];
+}
+
+function addFilesToQueue(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    let warnings = [];
+
+    for (const file of files) {
+        if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+            warnings.push(`Limite máximo de ${MAX_ATTACHMENTS} arquivos por mensagem atingido.`);
+            break;
+        }
+        if (file.size <= 0) {
+            warnings.push(`O arquivo "${file.name}" está vazio.`);
+            continue;
+        }
+        if (file.size > MAX_ATTACHMENT_SIZE) {
+            warnings.push(`"${file.name}" excede o limite de ${formatFileSize(MAX_ATTACHMENT_SIZE)}.`);
+            continue;
+        }
+        const check = isAllowedAttachmentFile(file);
+        if (!check.ok) {
+            warnings.push(check.reason);
+            continue;
+        }
+
+        const id = `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const objectUrl = check.type === 'image' ? URL.createObjectURL(file) : null;
+        pendingAttachments.push({
+            id,
+            file,
+            name: file.name || 'anexo',
+            size: file.size,
+            mimeType: file.type || (check.type === 'image' ? 'image/png' : 'application/octet-stream'),
+            type: check.type,
+            objectUrl
+        });
+    }
+
+    renderAttachmentPreview();
+    if (warnings.length > 0) {
+        showAttachmentNotice(warnings[0]);
+    }
+}
+
+function removePendingAttachment(id) {
+    const idx = pendingAttachments.findIndex(item => item.id === id);
+    if (idx === -1) return;
+    const [removed] = pendingAttachments.splice(idx, 1);
+    if (removed && removed.objectUrl) {
+        try { URL.revokeObjectURL(removed.objectUrl); } catch (_) {}
+    }
+    renderAttachmentPreview();
+}
+
+function clearPendingAttachments(revokeUrls = true) {
+    if (revokeUrls) {
+        pendingAttachments.forEach(item => {
+            if (item.objectUrl) {
+                try { URL.revokeObjectURL(item.objectUrl); } catch (_) {}
+            }
+        });
+    }
+    pendingAttachments = [];
+    renderAttachmentPreview();
+}
+
+function renderAttachmentPreview() {
+    const container = document.getElementById('attachment-preview-list');
+    if (!container) return;
+
+    container.innerHTML = '';
+    if (pendingAttachments.length === 0) {
+        container.style.display = 'none';
+        return;
+    }
+
+    container.style.display = 'flex';
+    pendingAttachments.forEach(item => {
+        const chip = document.createElement('div');
+        chip.className = 'attachment-preview-item';
+
+        if (item.type === 'image' && item.objectUrl) {
+            const img = document.createElement('img');
+            img.className = 'attachment-preview-thumb';
+            img.src = item.objectUrl;
+            img.alt = item.name;
+            img.style.cursor = 'zoom-in';
+            img.onclick = () => openImageLightbox(item.objectUrl, item.name);
+            chip.appendChild(img);
+        } else {
+            const iconWrap = document.createElement('div');
+            iconWrap.className = 'attachment-preview-icon';
+            const icon = document.createElement('i');
+            icon.className = getFileIconClass(item.name, item.mimeType);
+            iconWrap.appendChild(icon);
+            chip.appendChild(iconWrap);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'attachment-preview-meta';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'attachment-preview-name';
+        nameEl.textContent = item.name;
+        nameEl.title = item.name;
+
+        const sizeEl = document.createElement('span');
+        sizeEl.className = 'attachment-preview-size';
+        sizeEl.textContent = formatFileSize(item.size);
+
+        meta.appendChild(nameEl);
+        meta.appendChild(sizeEl);
+        chip.appendChild(meta);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'attachment-remove-btn';
+        removeBtn.title = 'Remover anexo';
+        removeBtn.innerHTML = '&times;';
+        removeBtn.onclick = () => removePendingAttachment(item.id);
+        chip.appendChild(removeBtn);
+
+        container.appendChild(chip);
+    });
+}
+
+function openImageLightbox(src, caption = '') {
+    const modal = document.getElementById('image-lightbox');
+    const img = document.getElementById('lightbox-img');
+    const cap = document.getElementById('lightbox-caption');
+    if (!modal || !img) return;
+    img.src = src;
+    img.alt = caption || '';
+    if (cap) cap.textContent = caption || '';
+    modal.style.display = 'flex';
+}
+
+function closeImageLightbox() {
+    const modal = document.getElementById('image-lightbox');
+    const img = document.getElementById('lightbox-img');
+    if (!modal) return;
+    modal.style.display = 'none';
+    if (img) img.src = '';
+}
+
+const OPENAI_TARGET_MODELS = [
     { name: 'GPT-4o', id: 'gpt-4o', reasoning: false },
     { name: 'GPT-4o Mini', id: 'gpt-4o-mini', reasoning: false },
     { name: 'o3-mini', id: 'o3-mini', reasoning: true },
@@ -16,6 +254,29 @@ const TARGET_MODELS = [
     { name: 'DeepSeek-R1 (OpenAI/Local)', id: 'deepseek-r1:8b', reasoning: true },
     { name: 'Qwen 3 / 3.6 (Reasoning)', id: 'qwen36', reasoning: true }
 ];
+
+const OLLAMA_TARGET_MODELS = [
+    { name: 'Llama 3 (8B)', id: 'llama3', reasoning: false },
+    { name: 'Llama 3.1 (8B)', id: 'llama3.1', reasoning: false },
+    { name: 'Llama 3.2 (1B)', id: 'llama3.2:1b', reasoning: false },
+    { name: 'Llama 3.2 (3B)', id: 'llama3.2:3b', reasoning: false },
+    { name: 'Phi-3 Mini (3.8B)', id: 'phi3:mini', reasoning: false },
+    { name: 'Phi-3.5 Mini (3.8B)', id: 'phi3.5', reasoning: false },
+    { name: 'Mistral v0.3 (7B)', id: 'mistral:v0.3', reasoning: false },
+    { name: 'DeepSeek-R1 (1.5B)', id: 'deepseek-r1:1.5b', reasoning: true },
+    { name: 'DeepSeek-R1 (7B)', id: 'deepseek-r1:7b', reasoning: true },
+    { name: 'DeepSeek-R1 (8B)', id: 'deepseek-r1:8b', reasoning: true },
+    { name: 'Gemma 2 (2B)', id: 'gemma2:2b', reasoning: false },
+    { name: 'Gemma 2 (9B)', id: 'gemma2:9b', reasoning: false },
+    { name: 'Qwen 2.5 (7B)', id: 'qwen2.5:7b', reasoning: false }
+];
+
+const TARGET_MODELS = IS_OLLAMA ? OLLAMA_TARGET_MODELS : OPENAI_TARGET_MODELS;
+
+// Compara nomes de modelos ignorando maiúsculas e o sufixo ":latest" do Ollama
+function normalizeModelName(name) {
+    return (name || '').toLowerCase().trim().replace(/:latest$/, '');
+}
 
 function isReasoningModel(modelId) {
     if (!modelId) return false;
@@ -30,6 +291,7 @@ function isReasoningModel(modelId) {
             meta.reasoning === true ||
             meta.supports_thinking === true ||
             meta.supports_reasoning === true ||
+            (Array.isArray(meta.capabilities) && meta.capabilities.includes('thinking')) ||
             (meta.capabilities && (meta.capabilities.thinking === true || meta.capabilities.reasoning === true))
         ) {
             return true;
@@ -120,6 +382,8 @@ async function createNewChat() {
     const res = await fetch('api.php?action=new_conversation');
     const data = await res.json();
     currentConversationId = data.id;
+    revokeActiveMessageObjectUrls();
+    clearPendingAttachments(true);
     document.getElementById('chat-messages').innerHTML = '';
     loadHistory();
 }
@@ -246,6 +510,7 @@ async function deleteChat(chatId, title) {
 
 async function selectChat(id) {
     currentConversationId = id;
+    revokeActiveMessageObjectUrls();
     loadHistory();
     const res = await fetch(`api.php?action=get_messages&conversation_id=${id}`);
     const messages = await res.json();
@@ -260,7 +525,7 @@ async function selectChat(id) {
                 metricsObj = null;
             }
         }
-        addMessage(msg.role, msg.content, false, metricsObj);
+        addMessage(msg.role, msg.content, false, metricsObj, msg.attachments || []);
     });
     chatBox.scrollTop = chatBox.scrollHeight;
 }
@@ -426,7 +691,7 @@ function copyMessageResponse(btn) {
     copyToClipboard(rawText.trim(), btn);
 }
 
-function addMessage(role, content, isStreaming = false, metrics = null) {
+function addMessage(role, content, isStreaming = false, metrics = null, attachments = []) {
     const chatBox = document.getElementById('chat-messages');
     let msgDiv;
 
@@ -448,7 +713,79 @@ function addMessage(role, content, isStreaming = false, metrics = null) {
             bubble.className = 'bubble';
             msgDiv.appendChild(bubble);
         }
-        bubble.innerText = content;
+        bubble.innerHTML = '';
+
+        const hasText = typeof content === 'string' && content.trim() !== '';
+        if (Array.isArray(attachments) && attachments.length > 0) {
+            const attWrap = document.createElement('div');
+            attWrap.className = hasText ? 'message-attachments' : 'message-attachments no-text';
+
+            attachments.forEach(att => {
+                const name = att.original_name || att.name || 'anexo';
+                const size = att.file_size !== undefined ? att.file_size : (att.size || 0);
+                const mime = att.mime_type || att.mimeType || '';
+                const type = att.attachment_type || att.type || '';
+                const url = att.url || att.objectUrl || '';
+
+                if (type === 'image' && url) {
+                    const img = document.createElement('img');
+                    img.className = 'msg-attachment-image';
+                    img.src = url;
+                    img.alt = name;
+                    img.title = `${name} (${formatFileSize(size)})`;
+                    img.loading = 'lazy';
+                    img.onclick = () => openImageLightbox(url, name);
+                    attWrap.appendChild(img);
+                } else {
+                    const el = url ? document.createElement('a') : document.createElement('div');
+                    el.className = 'msg-attachment-file';
+                    if (url) {
+                        el.href = url.includes('api.php?') ? `${url}&download=1` : url;
+                        el.download = name;
+                        el.target = '_blank';
+                        el.rel = 'noopener';
+                    }
+                    el.title = `${name} (${formatFileSize(size)})`;
+
+                    const icon = document.createElement('i');
+                    icon.className = `${getFileIconClass(name, mime)} att-type-icon`;
+                    el.appendChild(icon);
+
+                    const info = document.createElement('div');
+                    info.className = 'msg-attachment-file-info';
+
+                    const nameSpan = document.createElement('span');
+                    nameSpan.className = 'msg-attachment-file-name';
+                    nameSpan.textContent = name;
+
+                    const sizeSpan = document.createElement('span');
+                    sizeSpan.className = 'msg-attachment-file-size';
+                    sizeSpan.textContent = formatFileSize(size);
+
+                    info.appendChild(nameSpan);
+                    info.appendChild(sizeSpan);
+                    el.appendChild(info);
+
+                    if (url && url.includes('api.php?')) {
+                        const dlIcon = document.createElement('i');
+                        dlIcon.className = 'fa-solid fa-download msg-attachment-download-icon';
+                        el.appendChild(dlIcon);
+                    }
+
+                    attWrap.appendChild(el);
+                }
+            });
+
+            bubble.appendChild(attWrap);
+        }
+
+        if (hasText) {
+            const textDiv = document.createElement('div');
+            textDiv.className = 'msg-text-content';
+            textDiv.textContent = content;
+            bubble.appendChild(textDiv);
+        }
+
         chatBox.scrollTop = chatBox.scrollHeight;
         return msgDiv;
     }
@@ -587,7 +924,7 @@ function stopResponse() {
 async function enviar() {
     const input = document.getElementById('msg-input');
     const msg = input.value.trim();
-    if (!msg) return;
+    if (!msg && pendingAttachments.length === 0) return;
 
     if (!currentConversationId) {
         await createNewChat();
@@ -597,9 +934,24 @@ async function enviar() {
         }
     }
 
+    const attachmentsToSend = [...pendingAttachments];
+    const localAttachments = attachmentsToSend.map(item => {
+        if (item.objectUrl) {
+            activeMessageObjectUrls.push(item.objectUrl);
+        }
+        return {
+            original_name: item.name,
+            mime_type: item.mimeType,
+            file_size: item.size,
+            attachment_type: item.type,
+            url: item.objectUrl || ''
+        };
+    });
+
     input.value = '';
     input.style.height = 'auto';
-    addMessage('user', msg);
+    clearPendingAttachments(false);
+    addMessage('user', msg, false, null, localAttachments);
 
     const sendBtn = document.getElementById('send-btn');
     
@@ -697,14 +1049,32 @@ async function enviar() {
         const selectedModel = document.getElementById('model-select').value;
         const shouldThink = isReasoningModel(selectedModel) && reasoningEnabled;
 
+        const formData = new FormData();
+        formData.append('prompt', msg);
+        formData.append('conversation_id', String(currentConversationId));
+        formData.append('model', selectedModel);
+        formData.append('think', shouldThink ? '1' : '0');
+        attachmentsToSend.forEach(item => {
+            formData.append('attachments[]', item.file, item.name);
+        });
+
         const response = await fetch('chat.php', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: `prompt=${encodeURIComponent(msg)}&conversation_id=${currentConversationId}&model=${encodeURIComponent(selectedModel)}&think=${shouldThink ? '1' : '0'}`,
+            body: formData,
             signal: abortController.signal
         });
 
-        if (!response.ok) throw new Error("Erro na requisição ao servidor");
+        const respContentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (!response.ok || respContentType.includes('application/json')) {
+            let errMsg = "Erro na requisição ao servidor";
+            try {
+                const errJson = await response.json();
+                if (errJson && errJson.error) {
+                    errMsg = typeof errJson.error === 'object' ? (errJson.error.message || JSON.stringify(errJson.error)) : errJson.error;
+                }
+            } catch (_) {}
+            throw new Error(errMsg);
+        }
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -1042,14 +1412,29 @@ async function enviar() {
     }
 }
 
+let modelLoading = false;
+
+// Modelos carregados na memória (só a API nativa do Ollama informa)
+async function fetchRunningModels() {
+    if (!IS_OLLAMA) return [];
+    try {
+        const res = await fetch('api.php?action=list_running_models');
+        const data = await res.json();
+        return (data.models || []).map(m => m.name).filter(Boolean);
+    } catch (e) {
+        return [];
+    }
+}
+
 async function checkServiceStatus() {
+    if (modelLoading) return;
     try {
         const res = await fetch('api.php?action=check_status');
         const data = await res.json();
         const dot = document.getElementById('status-dot');
         const text = document.getElementById('status-text');
 
-        let endpointLabel = 'API OpenAI';
+        let endpointLabel = data.error || (IS_OLLAMA ? 'Ollama' : 'API OpenAI');
         if (data.base_url) {
             try {
                 const u = new URL(data.base_url);
@@ -1061,7 +1446,15 @@ async function checkServiceStatus() {
 
         if (data.online) {
             dot.className = 'status-dot online';
-            text.innerHTML = `Online <span style="font-size: 11px; opacity: 0.8; margin-left: 5px;">• ${escapeHtml(endpointLabel)}</span>`;
+            let detail = escapeHtml(endpointLabel);
+            if (IS_OLLAMA) {
+                const running = await fetchRunningModels();
+                detail = running.length > 0
+                    ? `Ativo: 🚀 <b>${escapeHtml(running.map(m => m.replace(/:latest$/, '')).join(', '))}</b>`
+                    : 'Nenhum modelo ativo';
+            }
+            if (modelLoading) return; // Não sobrescreve o aviso de carregamento
+            text.innerHTML = `Online <span style="font-size: 11px; opacity: 0.8; margin-left: 5px;">• ${detail}</span>`;
             if (installedModelsGlobal.length === 0) {
                 fetchModels();
             }
@@ -1078,6 +1471,7 @@ async function checkServiceStatus() {
 }
 
 async function fetchModels() {
+    if (IS_OLLAMA) return fetchOllamaModels();
     try {
         const res = await fetch('api.php?action=list_models');
         const data = await res.json();
@@ -1127,13 +1521,13 @@ async function fetchModels() {
         select.appendChild(targetGroup);
 
         // Prioriza modelos reais retornados pelo servidor (/v1/models)
-        const lastModel = localStorage.getItem('selectedModel');
+        const lastModel = localStorage.getItem(SELECTED_MODEL_KEY);
         if (availableModelIds.length > 0) {
             if (lastModel && availableModelIds.includes(lastModel)) {
                 select.value = lastModel;
             } else {
                 select.value = availableModelIds[0];
-                localStorage.setItem('selectedModel', availableModelIds[0]);
+                localStorage.setItem(SELECTED_MODEL_KEY, availableModelIds[0]);
             }
         } else if (lastModel && Array.from(select.options).some(o => o.value === lastModel)) {
             select.value = lastModel;
@@ -1148,11 +1542,133 @@ async function fetchModels() {
     }
 }
 
+// Lista do modo Ollama: instalados (com indicação do que está na memória) e sugestões a instalar
+async function fetchOllamaModels() {
+    const select = document.getElementById('model-select');
+    try {
+        const [res, running] = await Promise.all([fetch('api.php?action=list_models'), fetchRunningModels()]);
+        const installed = (await res.json()).data || [];
+
+        serverModelsMeta = {};
+        installed.forEach(m => {
+            serverModelsMeta[m.id] = m;
+            serverModelsMeta[m.id.toLowerCase().trim()] = m;
+        });
+        const installedIds = installed.map(m => m.id);
+        installedModelsGlobal = installedIds;
+
+        const findInstalled = (name) => name && installedIds.find(m => normalizeModelName(m) === normalizeModelName(name));
+        const isRunning = (name) => running.some(m => normalizeModelName(m) === normalizeModelName(name));
+
+        select.innerHTML = '';
+
+        if (installedIds.length > 0) {
+            const group = document.createElement('optgroup');
+            group.label = `Modelos Instalados no Ollama (${installedIds.length})`;
+            installedIds.forEach(id => {
+                const target = TARGET_MODELS.find(t => normalizeModelName(t.id) === normalizeModelName(id));
+                const label = (target ? `${target.name} [${id}]` : id) + (isReasoningModel(id) ? ' 🧠' : '');
+                const opt = document.createElement('option');
+                opt.value = id;
+                if (isRunning(id)) {
+                    opt.innerText = `${label} 🚀 (Rodando / VRAM)`;
+                    opt.style.fontWeight = 'bold';
+                    opt.style.color = '#3fb950';
+                } else {
+                    opt.innerText = `${label} ✅ (Instalado)`;
+                }
+                group.appendChild(opt);
+            });
+            select.appendChild(group);
+        }
+
+        const suggested = TARGET_MODELS.filter(t => !findInstalled(t.id));
+        if (suggested.length > 0) {
+            const group = document.createElement('optgroup');
+            group.label = installedIds.length > 0 ? 'Modelos Sugeridos (Pull necessário)' : 'Modelos Sugeridos (Nenhum modelo detectado no Ollama)';
+            suggested.forEach(target => {
+                const opt = document.createElement('option');
+                opt.value = target.id;
+                opt.innerText = `${target.name} ⏳ (Pull necessário)`;
+                opt.style.color = '#888';
+                group.appendChild(opt);
+            });
+            select.appendChild(group);
+        }
+
+        // Prioridade: último escolhido (se instalado), modelo já na memória, primeiro instalado que não seja de embedding
+        const isChatModel = (m) => !m.toLowerCase().includes('embed');
+        const preferred = findInstalled(localStorage.getItem(SELECTED_MODEL_KEY))
+            || findInstalled(running.find(isChatModel))
+            || installedIds.find(isChatModel)
+            || installedIds[0];
+        if (preferred) select.value = preferred;
+    } catch (e) {
+        console.error("Erro ao buscar modelos:", e);
+        select.innerHTML = '<option value="">Erro ao carregar modelos</option>';
+    }
+    updateReasoningUI();
+}
+
+// Carrega o modelo escolhido na memória do Ollama (e descarrega os demais)
+async function activateOllamaModel(select) {
+    const selectedModel = select.value;
+    const restorePrevious = async () => {
+        const last = localStorage.getItem(SELECTED_MODEL_KEY);
+        if (last && Array.from(select.options).some(o => o.value === last)) {
+            select.value = last;
+        } else {
+            await fetchModels();
+        }
+        updateReasoningUI();
+    };
+
+    const isInstalled = installedModelsGlobal.some(m => normalizeModelName(m) === normalizeModelName(selectedModel));
+    if (!isInstalled) {
+        alert(`⚠️ O modelo "${selectedModel}" precisa ser instalado primeiro.\nExecute no terminal: ollama pull ${selectedModel}`);
+        await restorePrevious();
+        return;
+    }
+
+    const sendBtn = document.getElementById('send-btn');
+    const msgInput = document.getElementById('msg-input');
+    const statusText = document.getElementById('status-text');
+
+    modelLoading = true;
+    select.disabled = true;
+    sendBtn.disabled = true;
+    msgInput.disabled = true;
+    statusText.innerHTML = `<span style="color: #fbbf24;"><i class="fa-solid fa-spinner fa-spin" style="margin-right: 5px;"></i> Inicializando <b>${escapeHtml(selectedModel)}</b>...</span>`;
+
+    try {
+        const formData = new FormData();
+        formData.append('model', selectedModel);
+        const res = await fetch('api.php?action=run_model', { method: 'POST', body: formData });
+        const result = await res.json();
+        if (!result.success) throw new Error(result.error || 'Erro desconhecido ao carregar modelo');
+        localStorage.setItem(SELECTED_MODEL_KEY, selectedModel);
+        await fetchModels();
+    } catch (err) {
+        console.error("Erro ao ativar modelo:", err);
+        alert(`❌ Falha ao carregar o modelo "${selectedModel}": ${err.message}`);
+        await restorePrevious();
+    } finally {
+        modelLoading = false;
+        select.disabled = false;
+        sendBtn.disabled = false;
+        msgInput.disabled = false;
+        checkServiceStatus();
+    }
+}
+
 // Salva a seleção do modelo e atualiza os controles
 document.getElementById('model-select').addEventListener('change', (e) => {
-    const selectedModel = e.target.value;
-    localStorage.setItem('selectedModel', selectedModel);
     updateReasoningUI();
+    if (IS_OLLAMA) {
+        activateOllamaModel(e.target);
+    } else {
+        localStorage.setItem(SELECTED_MODEL_KEY, e.target.value);
+    }
 });
 
 // Inicialização
@@ -1177,3 +1693,96 @@ document.getElementById('msg-input').addEventListener('keydown', (e) => {
         enviar();
     }
 });
+
+// Eventos de anexo: botão de clipe, seleção de arquivo, drag & drop, colar e lightbox
+(function setupAttachmentEvents() {
+    const attachBtn = document.getElementById('attach-btn');
+    const fileInput = document.getElementById('file-input');
+    const msgInput = document.getElementById('msg-input');
+    const mainChat = document.getElementById('main-chat');
+    const dropOverlay = document.getElementById('drop-overlay');
+    const lightbox = document.getElementById('image-lightbox');
+    const lightboxClose = lightbox ? lightbox.querySelector('.lightbox-close') : null;
+
+    if (attachBtn && fileInput) {
+        attachBtn.addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files && e.target.files.length > 0) {
+                addFilesToQueue(e.target.files);
+            }
+            e.target.value = '';
+        });
+    }
+
+    if (msgInput) {
+        msgInput.addEventListener('paste', (e) => {
+            const cd = e.clipboardData;
+            if (!cd) return;
+            const pastedFiles = [];
+            if (cd.files && cd.files.length > 0) {
+                for (const f of cd.files) pastedFiles.push(f);
+            } else if (cd.items) {
+                for (const item of cd.items) {
+                    if (item.kind === 'file') {
+                        const f = item.getAsFile();
+                        if (f) pastedFiles.push(f);
+                    }
+                }
+            }
+            if (pastedFiles.length > 0) {
+                e.preventDefault();
+                addFilesToQueue(pastedFiles);
+            }
+        });
+    }
+
+    if (mainChat && dropOverlay) {
+        const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+
+        mainChat.addEventListener('dragenter', (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth++;
+            dropOverlay.classList.add('visible');
+        });
+
+        mainChat.addEventListener('dragover', (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+        });
+
+        mainChat.addEventListener('dragleave', (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth = Math.max(0, dragDepth - 1);
+            if (dragDepth === 0) {
+                dropOverlay.classList.remove('visible');
+            }
+        });
+
+        mainChat.addEventListener('drop', (e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth = 0;
+            dropOverlay.classList.remove('visible');
+            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                addFilesToQueue(e.dataTransfer.files);
+            }
+        });
+    }
+
+    if (lightbox) {
+        lightbox.addEventListener('click', (e) => {
+            if (e.target === lightbox) closeImageLightbox();
+        });
+    }
+    if (lightboxClose) {
+        lightboxClose.addEventListener('click', closeImageLightbox);
+    }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && lightbox && lightbox.style.display !== 'none') {
+            closeImageLightbox();
+        }
+    });
+})();

@@ -1,10 +1,14 @@
 <?php
 define('API_ALLOW_NO_DB', true);
 require 'db.php';
+require_once 'attachments.php';
+require_once 'ollama.php';
 
 $action = $_GET['action'] ?? '';
 
-header('Content-Type: application/json');
+if ($action !== 'get_attachment') {
+    header('Content-Type: application/json');
+}
 
 /**
  * Executa requisição HTTP (GET ou POST) compatível com ambientes com ou sem extensão cURL (ex: XAMPP local)
@@ -102,10 +106,94 @@ elseif ($action === 'get_messages') {
         echo json_encode([]);
         exit;
     }
-    $conv_id = $_GET['conversation_id'] ?? 0;
-    $stmt = $pdo->prepare("SELECT role, content, model, metrics, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC");
+    $conv_id = (int)($_GET['conversation_id'] ?? 0);
+    $stmt = $pdo->prepare("SELECT id, role, content, model, metrics, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC");
     $stmt->execute([$conv_id]);
-    echo json_encode($stmt->fetchAll());
+    $messages = $stmt->fetchAll();
+
+    $attachmentsByMsg = [];
+    if (!empty($messages)) {
+        try {
+            $stmtAtt = $pdo->prepare("SELECT id, message_id, original_name, mime_type, file_size, attachment_type FROM message_attachments WHERE conversation_id = ? ORDER BY id ASC");
+            $stmtAtt->execute([$conv_id]);
+            foreach ($stmtAtt->fetchAll() as $attRow) {
+                $mid = (int)$attRow['message_id'];
+                $attachmentsByMsg[$mid][] = format_attachment_for_client($attRow);
+            }
+        } catch (\PDOException $e) {
+            $attachmentsByMsg = [];
+        }
+    }
+
+    foreach ($messages as &$msg) {
+        $mid = (int)$msg['id'];
+        $msg['attachments'] = $attachmentsByMsg[$mid] ?? [];
+    }
+    unset($msg);
+
+    echo json_encode($messages);
+}
+
+elseif ($action === 'get_attachment') {
+    if (!$pdo) {
+        http_response_code(503);
+        header('Content-Type: application/json');
+        echo json_encode(['error' => 'Banco de dados indisponível']);
+        exit;
+    }
+    $att_id = (int)($_GET['id'] ?? 0);
+    if ($att_id <= 0) {
+        http_response_code(400);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'ID de anexo inválido.';
+        exit;
+    }
+
+    $stmt = $pdo->prepare("SELECT id, original_name, stored_name, mime_type, file_size, attachment_type FROM message_attachments WHERE id = ? LIMIT 1");
+    $stmt->execute([$att_id]);
+    $row = $stmt->fetch();
+
+    if (!$row) {
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Anexo não encontrado.';
+        exit;
+    }
+
+    $filePath = ATTACHMENT_UPLOAD_DIR . '/' . basename((string)$row['stored_name']);
+    if (!is_file($filePath) || !is_readable($filePath)) {
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'Arquivo não encontrado no servidor.';
+        exit;
+    }
+
+    $safeFilename = str_replace(['"', "\r", "\n", '\\'], ['_', '', '', '_'], basename((string)$row['original_name']));
+    $forceDownload = (($_GET['download'] ?? '') === '1');
+    $safeImageMimes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    $isSafeInlineImage = ($row['attachment_type'] === 'image' && in_array($row['mime_type'], $safeImageMimes, true) && !$forceDownload);
+
+    header('X-Content-Type-Options: nosniff');
+    if ($isSafeInlineImage) {
+        header('Content-Type: ' . $row['mime_type']);
+        header('Content-Disposition: inline; filename="' . $safeFilename . '"');
+        header('Cache-Control: private, max-age=86400');
+    } else {
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . $safeFilename . '"');
+        header('Cache-Control: private, no-store');
+    }
+
+    $fileSize = @filesize($filePath);
+    if ($fileSize !== false) {
+        header('Content-Length: ' . $fileSize);
+    }
+
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    readfile($filePath);
+    exit;
 } 
 
 elseif ($action === 'new_conversation') {
@@ -144,6 +232,18 @@ elseif ($action === 'delete_conversation') {
     }
     $conv_id = (int)($_POST['conversation_id'] ?? $_GET['conversation_id'] ?? 0);
     if ($conv_id > 0) {
+        try {
+            $stmtFiles = $pdo->prepare("SELECT stored_name FROM message_attachments WHERE conversation_id = ?");
+            $stmtFiles->execute([$conv_id]);
+            $storedNames = $stmtFiles->fetchAll(PDO::FETCH_COLUMN);
+            if (!empty($storedNames)) {
+                delete_attachment_files($storedNames);
+            }
+            $stmtAtt = $pdo->prepare("DELETE FROM message_attachments WHERE conversation_id = ?");
+            $stmtAtt->execute([$conv_id]);
+        } catch (\PDOException $e) {
+            // Continua exclusão mesmo se a tabela de anexos ainda não tiver registros
+        }
         $stmtMsg = $pdo->prepare("DELETE FROM messages WHERE conversation_id = ?");
         $stmtMsg->execute([$conv_id]);
         $stmt = $pdo->prepare("DELETE FROM conversations WHERE id = ?");
@@ -155,6 +255,18 @@ elseif ($action === 'delete_conversation') {
 } 
 
 elseif ($action === 'check_status') {
+    if ($api_type === 'ollama') {
+        $res = ollama_fetch_models($ollama_host, '/api/tags');
+        echo json_encode([
+            'online' => $res['ok'],
+            'http_code' => $res['http_code'],
+            'api_type' => $api_type,
+            'base_url' => $ollama_host,
+            'db_online' => ($pdo !== null)
+        ]);
+        exit;
+    }
+
     // 1. Consulta padrão OpenAI: GET /v1/models
     $res = openai_request_with_fallback('/models', $openai_base_url, $openai_api_key, null, 2, 4);
     $httpCode = $res['http_code'];
@@ -172,12 +284,20 @@ elseif ($action === 'check_status') {
     echo json_encode([
         'online' => $online,
         'http_code' => $httpCode,
+        'api_type' => $api_type,
         'base_url' => $openai_base_url,
         'db_online' => ($pdo !== null)
     ]);
 } 
 
 elseif ($action === 'list_models') {
+    if ($api_type === 'ollama') {
+        // Mesmo formato do /v1/models, com os modelos instalados no Ollama
+        $res = ollama_fetch_models($ollama_host, '/api/tags');
+        echo json_encode(['object' => 'list', 'data' => $res['models']]);
+        exit;
+    }
+
     // Consulta padrão OpenAI: GET /v1/models
     $res = openai_request_with_fallback('/models', $openai_base_url, $openai_api_key, null, 3, 5);
     $httpCode = $res['http_code'];
@@ -199,11 +319,22 @@ elseif ($action === 'list_models') {
 } 
 
 elseif ($action === 'list_running_models') {
-    echo json_encode(['models' => []]);
+    // O padrão OpenAI não informa modelos carregados; só o Ollama nativo tem esse recurso
+    $running = ($api_type === 'ollama') ? ollama_fetch_models($ollama_host, '/api/ps')['models'] : [];
+    echo json_encode(['models' => $running]);
 } 
 
 elseif ($action === 'run_model') {
-    $selected_model = $_POST['model'] ?? $_GET['model'] ?? '';
+    $selected_model = trim((string)($_POST['model'] ?? $_GET['model'] ?? ''));
+    if ($selected_model === '') {
+        echo json_encode(['success' => false, 'error' => 'Modelo não fornecido']);
+        exit;
+    }
+    if ($api_type === 'ollama') {
+        set_time_limit(0); // Carregar um modelo grande pode demorar
+        echo json_encode(ollama_run_model($ollama_host, $selected_model));
+        exit;
+    }
     echo json_encode([
         'success' => true,
         'loaded' => $selected_model,

@@ -11,8 +11,10 @@ services:
       - DB_NAME=chat_app
       - DB_USER=chat_user
       - DB_PASS=chat_password
+      - API_TYPE=openai  # openai ou ollama
       - OPENAI_BASE_URL=http://host.docker.internal:8081/v1
       - OPENAI_API_KEY=
+      - OLLAMA_HOST=http://host.docker.internal:11434
     depends_on:
       - db
     restart: always
