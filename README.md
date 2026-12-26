@@ -160,6 +160,7 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 | `OLLAMA_NUM_CTX` | *(modo `ollama`)* Tamanho do contexto em tokens. Aumente se anexos longos forem cortados | *(o Ollama decide)* | `16384` |
 | `API_TIMEOUT` | Segundos sem receber dados do modelo antes de desistir (não limita a duração total da resposta) | `900` | `1800` |
 | `API_MAX_TOKENS` | Máximo de tokens de resposta enviados ao modelo (`openai`: `max_tokens`; `ollama`: `options.num_predict`). Útil em servidores com limite padrão baixo (ex.: `1024`), principalmente com raciocínio ativado | *(o servidor decide)* | `4096` |
+| `API_REASONING_BUDGET` | *(Pantheon)* Limite de tokens no bloco `<think>` antes de forçar `</think>` (`reasoning_budget`) | *(padrão do modelo)* | `1024` |
 | `DB_HOST` | Host do banco de dados MySQL/MariaDB | `localhost` | `localhost` |
 | `DB_NAME` | Nome do banco de dados da aplicação | `chat_app` | `chat_app` |
 | `DB_USER` | Usuário do banco de dados | `ubuntu` | Seu usuário MySQL/MariaDB |
@@ -252,6 +253,7 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 | :--- | :--- | :--- | :--- |
 | **OpenAI Remota** | `https://api.openai.com/v1` | **Compatível mediante configuração** | Basta configurar `OPENAI_BASE_URL` e `OPENAI_API_KEY`. Suporta `Bearer` token, `stream_options.include_usage`, papel `developer` e `reasoning_effort`. |
 | **Ollama (API `/v1`)** | `http://127.0.0.1:11434/v1` | **Compatível mediante configuração** | Funciona diretamente utilizando a camada de compatibilidade OpenAI do Ollama (`/v1/chat/completions` e `/v1/models`). |
+| **Pantheon (`pantheon serve`)** | `http://<host>:<porta>/v1` | **Integração nativa automática** | Detectado por `owned_by: "pantheon"` em `/v1/models`. Envia `session_id` (`X-Session-Id`) para *prefix cache*, `enable_thinking`, `think_history: "drop_last"` (quando anunciado) e `reasoning_budget` (`API_REASONING_BUDGET`), exibe `cached_tokens`/`kv_used`/`kv_cap`/`resume` no tooltip e avisa em `repetition_loop`. Como o `pantheon serve` aceita apenas `content` em string por HTTP (sem visão nativa), imagens não são enviadas como `image_url`; se `tesseract` estiver instalado no servidor, o texto é extraído via OCR. |
 | **vLLM / llama.cpp (`llama-server`) / LM Studio / Local** | `http://<host>:<porta>/v1` | **Compatível mediante configuração** | Suporta qualquer servidor compatível com o contrato `/v1`, incluindo fallback de verificação de status em `/health` e `/models`. |
 
 ---
@@ -344,6 +346,8 @@ Ao final do stream, `chat.php` persiste no banco de dados o raciocínio encapsul
   * Se a aplicação PHP estiver rodando dentro de um container Docker e o servidor de inferência estiver no host, utilize `http://host.docker.internal:<porta>` (com `/v1` no modo `openai`) em vez de `127.0.0.1`.
 * **Erro `Erro ao conectar ou configurar o banco de dados`:**
   * Confirme se o serviço MySQL/MariaDB está ativo e se as credenciais `DB_HOST`, `DB_USER` e `DB_PASS` no arquivo `.env` estão corretas.
+* **Imagens anexadas no Pantheon não são analisadas visualmente:**
+  * O endpoint HTTP `pantheon serve` aceita apenas `content` como string (o encoder de visão existe apenas na API em C). Quando o `chat-php` detecta `owned_by: "pantheon"`, ele exibe um aviso ao anexar imagem, não envia o array `image_url` (evitando que o Pantheon zere a mensagem inteira) e tenta extrair o texto da imagem via **OCR (`tesseract`)** se instalado no servidor. Para análise visual real, utilize um modelo multimodal em um servidor que aceite `image_url` (ex.: `ollama` com `qwen2.5vl`/`llava`, `llama-server --mmproj` ou OpenAI `gpt-4o`).
 * **Respostas cortadas no meio (ex.: por volta de 1024 tokens ou no meio de tabelas):**
   * Servidores compatíveis com OpenAI (como **Pantheon**, `vLLM` ou `llama-server`) podem aplicar um `max_tokens` padrão baixo quando o cliente omite esse campo — e em modelos de raciocínio esse limite soma o bloco `<think>` mais a resposta final. Defina `API_MAX_TOKENS=4096` (ou `8192`) no `.env` e/ou clique no botão **Continuar resposta** exibido quando o servidor retorna `finish_reason: "length"`.
 * **Erro de tempo esgotado ao enviar um arquivo:**

@@ -44,6 +44,12 @@ if ($api_max_tokens < 0) {
     $api_max_tokens = 0;
 }
 
+// Opcional (Pantheon): limite de tokens no bloco <think> antes de forçar </think> (0 = padrão do modelo).
+$api_reasoning_budget = (int)($_ENV['API_REASONING_BUDGET'] ?? getenv('API_REASONING_BUDGET') ?: 0);
+if ($api_reasoning_budget < 0) {
+    $api_reasoning_budget = 0;
+}
+
 // Configurações da API OpenAI (ou endpoint compatível padrão /v1) — usadas quando API_TYPE=openai
 $openai_api_key = $_ENV['OPENAI_API_KEY'] ?? getenv('OPENAI_API_KEY') ?: 'ollama';
 $openai_base_url = $_ENV['OPENAI_BASE_URL'] ?? getenv('OPENAI_BASE_URL') ?: 'http://127.0.0.1:11434/v1';

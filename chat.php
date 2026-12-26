@@ -368,6 +368,11 @@ if ($prompt !== '') {
 $think_param = $_POST['think'] ?? '1';
 $think_enabled = ($think_param === '1' || $think_param === 'true');
 
+// Identifica provedor Pantheon (owned_by === "pantheon" em /v1/models) para usar recursos nativos
+$provider_param = strtolower(trim((string)($_POST['provider'] ?? '')));
+$is_pantheon = (!$is_ollama && $provider_param === 'pantheon');
+$think_history_support = strtolower(trim((string)($_POST['think_history_support'] ?? '')));
+
 // Identifica se é modelo da família de raciocínio (o1, o3, o4, deepseek-r1, qwen3/qwq)
 $is_o_series = !$is_ollama && (bool)preg_match('/^(o1|o3|o4)/i', $model);
 $is_qwen_reasoning = (stripos($model, 'qwen3') !== false) || (stripos($model, 'qwen-3') !== false) || (stripos($model, 'qwq') !== false);
@@ -377,7 +382,8 @@ $is_reasoning_model = $is_o_series || $is_qwen_reasoning || (stripos($model, 'r1
 $messages = [];
 // Modelos o1/o3 utilizam papel 'developer', outros utilizam 'system'
 $system_role = $is_o_series ? 'developer' : 'system';
-$qwen_switch = (!$is_ollama && $is_qwen_reasoning && !$think_enabled) ? " /no_think" : "";
+// Pantheon controla raciocínio via enable_thinking nativo, mantendo o system prompt estável para prefix cache
+$qwen_switch = (!$is_ollama && !$is_pantheon && $is_qwen_reasoning && !$think_enabled) ? " /no_think" : "";
 
 $formatting_guidelines = " Formate sempre em Markdown bem estruturado: use títulos hierárquicos (##, ###), listas com marcadores ou numeradas, negrito para termos-chave, blocos de código cercados com a linguagem indicada (sempre abra e feche ``` em linhas isoladas, nunca colado ao código ou texto) e tabelas GFM válidas (cada linha em sua própria linha, com todas as colunas completas). Evite excesso de emojis decorativos e conclua todas as seções e tabelas iniciadas.";
 
@@ -392,6 +398,7 @@ $messages[] = ["role" => $system_role, "content" => $system_content];
 
 // Aloca o orçamento de imagens das mensagens mais recentes para as mais antigas
 $remainingImageBudget = ATTACHMENT_MAX_HISTORY_IMAGES;
+$allowImageParts = ($is_ollama || !$is_pantheon);
 $builtUserContents = [];
 for ($i = count($history) - 1; $i >= 0; $i--) {
     $msg = $history[$i];
@@ -403,7 +410,8 @@ for ($i = count($history) - 1; $i >= 0; $i--) {
             $msgAtts,
             ($mid === $user_message_id),
             $is_ollama ? $ollama_host : $openai_base_url,
-            $remainingImageBudget
+            $remainingImageBudget,
+            $allowImageParts
         );
     }
 }
@@ -440,6 +448,18 @@ if ($is_ollama) {
         $data["max_tokens"] = $api_max_tokens;
     }
 
+    // Campos nativos do Pantheon (evita erros 400 na OpenAI oficial e em outros servidores /v1)
+    if ($is_pantheon) {
+        $data["session_id"] = "chat-php-conv-" . $conversation_id;
+        $data["enable_thinking"] = $think_enabled;
+        if ($think_history_support === 'drop_last') {
+            $data["think_history"] = "drop_last";
+        }
+        if ($think_enabled && $api_reasoning_budget > 0) {
+            $data["reasoning_budget"] = $api_reasoning_budget;
+        }
+    }
+
     // Para modelos que suportam parâmetro reasoning_effort (como o1, o3-mini)
     if ($is_o_series) {
         $data["reasoning_effort"] = $think_enabled ? "medium" : "low";
@@ -447,8 +467,12 @@ if ($is_ollama) {
 }
 
 $headers = [
-    'Content-Type: application/json'
+    'Content-Type: application/json',
+    'Expect:'
 ];
+if ($is_pantheon) {
+    $headers[] = 'X-Session-Id: chat-php-conv-' . $conversation_id;
+}
 if (!$is_ollama && !empty($openai_api_key)) {
     $headers[] = 'Authorization: Bearer ' . $openai_api_key;
 }
@@ -658,14 +682,31 @@ $processLine = function($rawLine) use (
 
         $tok_per_sec = ($gen_sec > 0.05 && $completion_tokens > 0) ? round($completion_tokens / $gen_sec, 1) : 0;
 
-        $final_metrics = json_encode([
+        $metricsData = [
             'eval_count' => $completion_tokens,
             'prompt_eval_count' => $prompt_tokens,
             'total_tokens' => $total_tokens,
             'total_sec' => $total_sec,
             'tok_per_sec' => $tok_per_sec,
             'finish_reason' => $finish_reason
-        ]);
+        ];
+        if (isset($json['usage']['prompt_tokens_details']['cached_tokens']) && is_numeric($json['usage']['prompt_tokens_details']['cached_tokens'])) {
+            $metricsData['cached_tokens'] = (int)$json['usage']['prompt_tokens_details']['cached_tokens'];
+        }
+        if (isset($json['usage']['kv_used']) && is_numeric($json['usage']['kv_used'])) {
+            $metricsData['kv_used'] = (int)$json['usage']['kv_used'];
+        }
+        if (isset($json['usage']['kv_cap']) && is_numeric($json['usage']['kv_cap'])) {
+            $metricsData['kv_cap'] = (int)$json['usage']['kv_cap'];
+        }
+        if (isset($json['usage']['resume']) && is_string($json['usage']['resume']) && $json['usage']['resume'] !== '') {
+            $metricsData['resume'] = $json['usage']['resume'];
+        }
+        if (isset($json['usage']['prefill_tokens']) && is_numeric($json['usage']['prefill_tokens'])) {
+            $metricsData['prefill_tokens'] = (int)$json['usage']['prefill_tokens'];
+        }
+
+        $final_metrics = json_encode($metricsData);
     }
 
     // Repassa a linha SSE (re-codificada em UTF-8 válido quando houve buffer/recuperação)
@@ -747,14 +788,32 @@ $executeStream = function($requestData) use (
         curl_setopt($ch, CURLOPT_TCP_NODELAY, 1);
         curl_setopt($ch, CURLOPT_BUFFERSIZE, 128);
 
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($ch, $chunk) use ($processChunk) {
-            $processChunk($chunk);
+        $rawErrorBody = '';
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function($ch, $chunk) use ($processChunk, &$rawErrorBody) {
+            $curHttpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            if ($curHttpCode >= 400) {
+                if (strlen($rawErrorBody) < 65536) {
+                    $rawErrorBody .= substr($chunk, 0, 65536 - strlen($rawErrorBody));
+                }
+            } else {
+                $processChunk($chunk);
+            }
             return strlen($chunk);
         });
 
         $exec_result = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $flushRemainingBuffer();
+
+        if ($httpCode >= 400 && $rawErrorBody !== '') {
+            $decodedErr = json_decode($rawErrorBody, true);
+            if (is_array($decodedErr)) {
+                $errMsg = $decodedErr['error']['message'] ?? $decodedErr['error'] ?? $decodedErr['detail'] ?? trim($rawErrorBody);
+            } else {
+                $errMsg = trim($rawErrorBody);
+            }
+            $stream_error = is_string($errMsg) ? $errMsg : json_encode($errMsg, JSON_UNESCAPED_UNICODE);
+        }
 
         if ($exec_result === false || $httpCode >= 400) {
             $error = $stream_error ?? (curl_errno($ch) === CURLE_OPERATION_TIMEDOUT && curl_getinfo($ch, CURLINFO_PRETRANSFER_TIME) > 0
@@ -864,8 +923,8 @@ $executeStream = function($requestData) use (
                 $error = $timeout_message;
             } elseif ($httpCode >= 400) {
                 $decodedErr = json_decode($rawErrorBody, true);
-                $errMsg = $decodedErr['error']['message'] ?? $decodedErr['error'] ?? ("HTTP $httpCode retornado pela API");
-                $error = is_string($errMsg) ? $errMsg : json_encode($errMsg);
+                $errMsg = $decodedErr['error']['message'] ?? $decodedErr['error'] ?? $decodedErr['detail'] ?? ("HTTP $httpCode retornado pela API");
+                $error = is_string($errMsg) ? $errMsg : json_encode($errMsg, JSON_UNESCAPED_UNICODE);
             }
         }
     }

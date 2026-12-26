@@ -14,7 +14,7 @@ let reasoningEnabled = localStorage.getItem('reasoningEnabled') !== 'false'; // 
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024; // 10 MB
 const ALLOWED_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
-const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
 const ALLOWED_DOC_EXTS = ['pdf', 'docx', 'xlsx', 'pptx', 'odt'];
 const ALLOWED_TEXT_EXTS = [
     'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'yaml', 'yml',
@@ -99,10 +99,23 @@ function revokeActiveMessageObjectUrls() {
     activeMessageObjectUrls = [];
 }
 
+function getModelMeta(modelId) {
+    if (!modelId) return null;
+    const name = String(modelId).toLowerCase().trim();
+    return serverModelsMeta[modelId] || serverModelsMeta[name] || null;
+}
+
+function isPantheonModel(modelId) {
+    if (IS_OLLAMA || !modelId) return false;
+    const meta = getModelMeta(modelId);
+    return !!(meta && String(meta.owned_by || '').toLowerCase() === 'pantheon');
+}
+
 function addFilesToQueue(fileList) {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
     let warnings = [];
+    let addedImage = false;
 
     for (const file of files) {
         if (pendingAttachments.length >= MAX_ATTACHMENTS) {
@@ -134,11 +147,20 @@ function addFilesToQueue(fileList) {
             type: check.type,
             objectUrl
         });
+        if (check.type === 'image') {
+            addedImage = true;
+        }
     }
 
     renderAttachmentPreview();
     if (warnings.length > 0) {
         showAttachmentNotice(warnings[0]);
+    } else if (addedImage) {
+        const select = document.getElementById('model-select');
+        const currentModel = select ? select.value : '';
+        if (isPantheonModel(currentModel)) {
+            showAttachmentNotice('Aviso: o Pantheon HTTP não suporta visão nativa. Se tesseract estiver instalado no servidor, o texto da imagem será extraído via OCR.');
+        }
     }
 }
 
@@ -747,12 +769,21 @@ function renderTruncationNoticeHtml(metrics) {
     if (typeof m === 'string') {
         try { m = JSON.parse(m); } catch (e) { return ''; }
     }
-    if (!m || m.finish_reason !== 'length') return '';
-    return `
+    if (!m) return '';
+    if (m.finish_reason === 'length') {
+        return `
         <div class="truncation-notice">
             <span class="truncation-text"><i class="fa-solid fa-triangle-exclamation"></i> Resposta interrompida pelo limite de tokens do modelo.</span>
             <button type="button" class="continue-response-btn" onclick="continueTruncatedResponse()">Continuar resposta</button>
         </div>`;
+    }
+    if (m.finish_reason === 'repetition_loop') {
+        return `
+        <div class="truncation-notice">
+            <span class="truncation-text"><i class="fa-solid fa-triangle-exclamation"></i> Resposta interrompida pelo servidor por detecção de repetição em loop.</span>
+        </div>`;
+    }
+    return '';
 }
 
 function continueTruncatedResponse() {
@@ -815,6 +846,16 @@ function renderMetricsHtml(metrics, isLive = false, liveData = null) {
     `;
     if (promptTokens > 0) {
         tooltipRows += `<div class="tooltip-row"><span>Tokens de prompt:</span> <span>${promptTokens} tokens</span></div>`;
+    }
+    if (m.cached_tokens > 0) {
+        tooltipRows += `<div class="tooltip-row"><span>Tokens em cache (prefix):</span> <span>${m.cached_tokens} tokens</span></div>`;
+    }
+    if (m.kv_used != null && m.kv_cap > 0) {
+        const pct = Math.round((m.kv_used / m.kv_cap) * 100);
+        tooltipRows += `<div class="tooltip-row"><span>Contexto (KV):</span> <span>${m.kv_used} / ${m.kv_cap} (${pct}%)</span></div>`;
+    }
+    if (m.resume) {
+        tooltipRows += `<div class="tooltip-row"><span>Cache de sessão:</span> <span>${escapeHtml(String(m.resume))}</span></div>`;
     }
 
     return `
@@ -1229,6 +1270,13 @@ async function enviar() {
         formData.append('conversation_id', String(currentConversationId));
         formData.append('model', selectedModel);
         formData.append('think', shouldThink ? '1' : '0');
+        if (isPantheonModel(selectedModel)) {
+            formData.append('provider', 'pantheon');
+            const meta = getModelMeta(selectedModel);
+            if (meta && Array.isArray(meta.think_history) && meta.think_history.includes('drop_last')) {
+                formData.append('think_history_support', 'drop_last');
+            }
+        }
         attachmentsToSend.forEach(item => {
             formData.append('attachments[]', item.file, item.name);
         });
@@ -1525,6 +1573,10 @@ async function enviar() {
                 aiMsgDiv.dataset.rawContent = cleanedFinalContent;
                 bubble.innerHTML = renderMarkdown(cleanedFinalContent);
                 enhanceMarkdownContent(bubble);
+            } else if (bubble && !timeoutReached && fullAiContent === "" && fullAiThinking === "") {
+                if (bubble.querySelector('.typing-indicator') || bubble.innerHTML.trim() === '') {
+                    bubble.innerHTML = "⚠️ O servidor encerrou a resposta sem retornar conteúdo.";
+                }
             }
 
             const thoughtContent = aiMsgDiv.querySelector('.thought-content');
@@ -1551,6 +1603,21 @@ async function enviar() {
                     total_sec: totalDurationSec,
                     finish_reason: finalFinishReason
                 };
+                if (finalOpenAiMetrics.prompt_tokens_details && typeof finalOpenAiMetrics.prompt_tokens_details.cached_tokens === 'number') {
+                    consolidatedMetrics.cached_tokens = finalOpenAiMetrics.prompt_tokens_details.cached_tokens;
+                }
+                if (typeof finalOpenAiMetrics.kv_used === 'number') {
+                    consolidatedMetrics.kv_used = finalOpenAiMetrics.kv_used;
+                }
+                if (typeof finalOpenAiMetrics.kv_cap === 'number') {
+                    consolidatedMetrics.kv_cap = finalOpenAiMetrics.kv_cap;
+                }
+                if (typeof finalOpenAiMetrics.resume === 'string' && finalOpenAiMetrics.resume !== '') {
+                    consolidatedMetrics.resume = finalOpenAiMetrics.resume;
+                }
+                if (typeof finalOpenAiMetrics.prefill_tokens === 'number') {
+                    consolidatedMetrics.prefill_tokens = finalOpenAiMetrics.prefill_tokens;
+                }
             } else if (finalOllamaMetrics && finalOllamaMetrics.eval_count) {
                 const evalCount = finalOllamaMetrics.eval_count;
                 const evalDuration = finalOllamaMetrics.eval_duration || 0;

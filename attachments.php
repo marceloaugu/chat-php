@@ -845,6 +845,38 @@ function extract_pdf_text(string $path, int $maxChars = ATTACHMENT_MAX_TEXT_CHAR
     return '';
 }
 
+function extract_image_ocr_text(string $path, int $maxChars = ATTACHMENT_MAX_TEXT_CHARS_CURRENT): string {
+    if (!is_file($path) || !is_readable($path) || !function_exists('shell_exec')) {
+        return '';
+    }
+
+    $isWindows = stripos(PHP_OS_FAMILY, 'Windows') !== false;
+    $whichCmd = $isWindows ? 'where tesseract 2>NUL' : 'command -v tesseract 2>/dev/null';
+    $tesseractBin = trim((string)@shell_exec($whichCmd));
+    if ($tesseractBin === '') {
+        return '';
+    }
+
+    $firstBin = trim(explode("\n", $tesseractBin)[0]);
+    if ($firstBin === '') {
+        return '';
+    }
+
+    $nullDev = $isWindows ? 'NUL' : '/dev/null';
+    $cmdWithLangs = escapeshellarg($firstBin) . ' ' . escapeshellarg($path) . ' stdout -l por+eng --psm 3 2>' . $nullDev;
+    $shellOut = @shell_exec($cmdWithLangs);
+    if (!is_string($shellOut) || trim($shellOut) === '') {
+        $cmdDefault = escapeshellarg($firstBin) . ' ' . escapeshellarg($path) . ' stdout --psm 3 2>' . $nullDev;
+        $shellOut = @shell_exec($cmdDefault);
+    }
+
+    if (is_string($shellOut) && trim($shellOut) !== '') {
+        return normalize_utf8_text($shellOut, $maxChars);
+    }
+
+    return '';
+}
+
 function extract_attachment_text(string $path, string $ext, string $attachmentType, int $maxChars = ATTACHMENT_MAX_TEXT_CHARS_CURRENT): string {
     if ($attachmentType === 'text') {
         return extract_text_file($path, $maxChars);
@@ -1035,7 +1067,8 @@ function build_openai_user_content(
     array $attachments,
     bool $isCurrentTurn,
     string $openaiBaseUrl,
-    int &$remainingImageBudget
+    int &$remainingImageBudget,
+    bool $allowImageParts = true
 ) {
     $textParts = [];
     $mediaParts = [];
@@ -1057,6 +1090,21 @@ function build_openai_user_content(
         $filePath = $storedName !== '' ? (ATTACHMENT_UPLOAD_DIR . '/' . basename($storedName)) : '';
 
         if ($type === 'image') {
+            if (!$allowImageParts) {
+                $ocrText = (string)($att['extracted_text'] ?? '');
+                if ($ocrText === '' && $isCurrentTurn && $filePath !== '' && is_file($filePath) && is_readable($filePath)) {
+                    $ocrText = extract_image_ocr_text($filePath, $maxChars);
+                }
+                if ($ocrText !== '') {
+                    if (mb_strlen($ocrText, 'UTF-8') > $maxChars) {
+                        $ocrText = mb_substr($ocrText, 0, $maxChars, 'UTF-8') . "\n\n[... conteúdo truncado devido ao tamanho do arquivo ...]";
+                    }
+                    $textParts[] = "[Imagem anexada: {$name} ({$size}) — texto extraído via OCR]\n```text\n{$ocrText}\n```";
+                } else {
+                    $textParts[] = "[Imagem anexada: {$name} ({$size}) — o servidor HTTP atual (Pantheon) aceita apenas texto e não foi possível extrair texto da imagem via OCR.]";
+                }
+                continue;
+            }
             if ($remainingImageBudget > 0 && $filePath !== '' && is_file($filePath) && is_readable($filePath)) {
                 $bin = @file_get_contents($filePath);
                 if (is_string($bin) && $bin !== '') {
