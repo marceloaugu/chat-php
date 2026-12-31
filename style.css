@@ -1004,8 +1004,69 @@ body {
     color: #8b949e;
 }
 
+.thought-content a {
+    color: #58a6ff;
+    text-decoration: none;
+}
+
+.thought-content a:hover {
+    text-decoration: underline;
+}
+
+.thought-content hr {
+    border: none;
+    border-top: 1px solid rgba(48, 54, 61, 0.7);
+    margin: 0.8em 0;
+}
+
 .thought-content .table-wrapper {
-    margin: 0.6em 0;
+    margin: 0.65em 0;
+    border: 1px solid rgba(88, 166, 255, 0.22);
+    background: rgba(13, 17, 23, 0.55);
+    border-radius: 6px;
+}
+
+.thought-content table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85em;
+    line-height: 1.45;
+}
+
+.thought-content thead {
+    background: rgba(22, 27, 34, 0.9);
+}
+
+.thought-content th,
+.thought-content td {
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(48, 54, 61, 0.7);
+    border-right: 1px solid rgba(48, 54, 61, 0.45);
+    text-align: left;
+    vertical-align: top;
+}
+
+.thought-content th:last-child,
+.thought-content td:last-child {
+    border-right: none;
+}
+
+.thought-content tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.thought-content th {
+    color: #c9d1d9;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.thought-content td {
+    color: #9aa2af;
+}
+
+.thought-content tbody tr:nth-child(even) {
+    background: rgba(255, 255, 255, 0.02);
 }
 
 /* ==========================================================

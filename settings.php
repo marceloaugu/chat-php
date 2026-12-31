@@ -50,6 +50,28 @@ if ($api_reasoning_budget < 0) {
     $api_reasoning_budget = 0;
 }
 
+// Opcional: parâmetros de amostragem (null / 0 = não envia o parâmetro e o servidor decide).
+$api_temperature_raw = trim((string)($_ENV['API_TEMPERATURE'] ?? getenv('API_TEMPERATURE')));
+$api_temperature = ($api_temperature_raw !== '' && is_numeric($api_temperature_raw)) ? (float)$api_temperature_raw : null;
+
+$api_top_p_raw = trim((string)($_ENV['API_TOP_P'] ?? getenv('API_TOP_P')));
+$api_top_p = ($api_top_p_raw !== '' && is_numeric($api_top_p_raw)) ? (float)$api_top_p_raw : null;
+
+$api_top_k = (int)($_ENV['API_TOP_K'] ?? getenv('API_TOP_K') ?: 0);
+if ($api_top_k < 0) {
+    $api_top_k = 0;
+}
+
+$api_presence_penalty_raw = trim((string)($_ENV['API_PRESENCE_PENALTY'] ?? getenv('API_PRESENCE_PENALTY')));
+$api_presence_penalty = ($api_presence_penalty_raw !== '' && is_numeric($api_presence_penalty_raw)) ? (float)$api_presence_penalty_raw : null;
+
+$api_frequency_penalty_raw = trim((string)($_ENV['API_FREQUENCY_PENALTY'] ?? getenv('API_FREQUENCY_PENALTY')));
+$api_frequency_penalty = ($api_frequency_penalty_raw !== '' && is_numeric($api_frequency_penalty_raw)) ? (float)$api_frequency_penalty_raw : null;
+
+// Opcional (Pantheon): habilita prefix cache por conversa via session_id / think_history (padrão: ativo).
+$pantheon_session_cache_raw = strtolower(trim((string)($_ENV['PANTHEON_SESSION_CACHE'] ?? getenv('PANTHEON_SESSION_CACHE'))));
+$pantheon_session_cache = !in_array($pantheon_session_cache_raw, ['0', 'false', 'off', 'no'], true);
+
 // Configurações da API OpenAI (ou endpoint compatível padrão /v1) — usadas quando API_TYPE=openai
 $openai_api_key = $_ENV['OPENAI_API_KEY'] ?? getenv('OPENAI_API_KEY') ?: 'ollama';
 $openai_base_url = $_ENV['OPENAI_BASE_URL'] ?? getenv('OPENAI_BASE_URL') ?: 'http://127.0.0.1:11434/v1';

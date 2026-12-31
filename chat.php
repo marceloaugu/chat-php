@@ -385,7 +385,14 @@ $system_role = $is_o_series ? 'developer' : 'system';
 // Pantheon controla raciocínio via enable_thinking nativo, mantendo o system prompt estável para prefix cache
 $qwen_switch = (!$is_ollama && !$is_pantheon && $is_qwen_reasoning && !$think_enabled) ? " /no_think" : "";
 
-$formatting_guidelines = " Formate sempre em Markdown bem estruturado: use títulos hierárquicos (##, ###), listas com marcadores ou numeradas, negrito para termos-chave, blocos de código cercados com a linguagem indicada (sempre abra e feche ``` em linhas isoladas, nunca colado ao código ou texto) e tabelas GFM válidas (cada linha em sua própria linha, com todas as colunas completas). Evite excesso de emojis decorativos e conclua todas as seções e tabelas iniciadas.";
+if ($is_pantheon) {
+    $formatting_guidelines = "\n\nRegras obrigatórias de formatação:\n"
+        . "- Use Markdown limpo: títulos (##, ###), parágrafos curtos, listas com marcadores ou numeradas, negrito e blocos de código cercados (``` em linhas isoladas, nunca colado ao texto).\n"
+        . "- PROIBIDO usar tabelas Markdown (não use linhas com barras verticais nem separadores de colunas). Para qualquer comparação, resumo ou ficha técnica, use exclusivamente listas com marcadores e subitens em negrito.\n"
+        . "- Evite excesso de emojis decorativos, nunca repita nem reescreva a resposta do início e finalize de forma direta.";
+} else {
+    $formatting_guidelines = " Formate sempre em Markdown bem estruturado: use títulos hierárquicos (##, ###), listas com marcadores ou numeradas, negrito para termos-chave, blocos de código cercados com a linguagem indicada (sempre abra e feche ``` em linhas isoladas, nunca colado ao código ou texto) e tabelas GFM válidas com separadores curtos (use |---|---|---| sem repetir dezenas de traços ou espaços para alinhar colunas, mantendo cada linha em sua própria linha e todas as colunas completas). Evite excesso de emojis decorativos e conclua todas as seções e tabelas iniciadas.";
+}
 
 if (!empty($context_extra)) {
     $system_content = "Você é um assistente útil e claro." . $formatting_guidelines . " Use estas " . $context_extra . $qwen_switch;
@@ -432,7 +439,19 @@ if ($is_ollama) {
     $url = "$ollama_host/api/chat";
     // Modelos sem raciocínio recusam o parâmetro "think"; por isso só é enviado quando faz sentido
     $think = ($think_enabled || $is_reasoning_model) ? $think_enabled : null;
-    $data = ollama_build_payload($model, $messages, $think, $ollama_num_gpu, $ollama_num_ctx, $api_max_tokens);
+    $data = ollama_build_payload(
+        $model,
+        $messages,
+        $think,
+        $ollama_num_gpu,
+        $ollama_num_ctx,
+        $api_max_tokens,
+        $api_temperature,
+        $api_top_p,
+        $api_top_k,
+        $api_presence_penalty,
+        $api_frequency_penalty
+    );
 } else {
     $url = "$openai_base_url/chat/completions";
     $data = [
@@ -448,13 +467,34 @@ if ($is_ollama) {
         $data["max_tokens"] = $api_max_tokens;
     }
 
+    // Parâmetros de amostragem opcionais (modelos o1/o3/o4 rejeitam temperature/top_p)
+    if (!$is_o_series) {
+        if ($api_temperature !== null) {
+            $data["temperature"] = $api_temperature;
+        }
+        if ($api_top_p !== null) {
+            $data["top_p"] = $api_top_p;
+        }
+        if ($api_top_k > 0 && stripos($openai_base_url, 'api.openai.com') === false) {
+            $data["top_k"] = $api_top_k;
+        }
+        if ($api_presence_penalty !== null) {
+            $data["presence_penalty"] = $api_presence_penalty;
+        }
+        if ($api_frequency_penalty !== null) {
+            $data["frequency_penalty"] = $api_frequency_penalty;
+        }
+    }
+
     // Campos nativos do Pantheon (evita erros 400 na OpenAI oficial e em outros servidores /v1)
     if ($is_pantheon) {
-        $data["session_id"] = "chat-php-conv-" . $conversation_id;
-        $data["enable_thinking"] = $think_enabled;
-        if ($think_history_support === 'drop_last') {
-            $data["think_history"] = "drop_last";
+        if ($pantheon_session_cache) {
+            $data["session_id"] = "chat-php-conv-" . $conversation_id;
+            if ($think_history_support === 'drop_last') {
+                $data["think_history"] = "drop_last";
+            }
         }
+        $data["enable_thinking"] = $think_enabled;
         if ($think_enabled && $api_reasoning_budget > 0) {
             $data["reasoning_budget"] = $api_reasoning_budget;
         }
@@ -470,7 +510,7 @@ $headers = [
     'Content-Type: application/json',
     'Expect:'
 ];
-if ($is_pantheon) {
+if ($is_pantheon && $pantheon_session_cache) {
     $headers[] = 'X-Session-Id: chat-php-conv-' . $conversation_id;
 }
 if (!$is_ollama && !empty($openai_api_key)) {

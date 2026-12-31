@@ -763,6 +763,19 @@ function applyCodeBlockFeatures(container) {
     enhanceMarkdownContent(container);
 }
 
+function renderThoughtContent(msgDiv, rawThought) {
+    if (!msgDiv) return;
+    const thoughtContent = msgDiv.querySelector('.thought-content');
+    if (!thoughtContent) return;
+    const thoughtBody = msgDiv.querySelector('.thought-body');
+    const shouldScroll = isNearBottom(thoughtBody, 80);
+    thoughtContent.innerHTML = renderMarkdown(rawThought);
+    enhanceMarkdownContent(thoughtContent);
+    if (thoughtBody && shouldScroll) {
+        thoughtBody.scrollTop = thoughtBody.scrollHeight;
+    }
+}
+
 function renderTruncationNoticeHtml(metrics) {
     if (!metrics) return '';
     let m = metrics;
@@ -1382,12 +1395,7 @@ async function enviar() {
                                 fullAiThinking += thinkChunk;
                                 streamTokens++;
 
-                                const thoughtContent = aiMsgDiv.querySelector('.thought-content');
-                                if (thoughtContent) {
-                                    thoughtContent.innerHTML = renderMarkdown(fullAiThinking);
-                                    const thoughtBody = aiMsgDiv.querySelector('.thought-body');
-                                    if (thoughtBody) thoughtBody.scrollTop = thoughtBody.scrollHeight;
-                                }
+                                renderThoughtContent(aiMsgDiv, fullAiThinking);
                             }
 
                             // B) Conteúdo principal da resposta (com suporte a <think>...</think> mesmo fragmentado entre tokens)
@@ -1452,10 +1460,7 @@ async function enviar() {
                                         fullAiThinking += processChunk;
                                     }
 
-                                    const thoughtContent = aiMsgDiv.querySelector('.thought-content');
-                                    if (thoughtContent) {
-                                        thoughtContent.innerHTML = renderMarkdown(fullAiThinking);
-                                    }
+                                    renderThoughtContent(aiMsgDiv, fullAiThinking);
                                 } else {
                                     fullAiContent += contentChunk;
                                 }
@@ -1490,8 +1495,7 @@ async function enviar() {
                                 }
                                 fullAiThinking += json.message.thinking;
                                 streamTokens++;
-                                const thoughtContent = aiMsgDiv.querySelector('.thought-content');
-                                if (thoughtContent) thoughtContent.innerHTML = renderMarkdown(fullAiThinking);
+                                renderThoughtContent(aiMsgDiv, fullAiThinking);
                             }
 
                             if (json.message.content) {

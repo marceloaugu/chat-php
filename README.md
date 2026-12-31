@@ -161,6 +161,12 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 | `API_TIMEOUT` | Segundos sem receber dados do modelo antes de desistir (não limita a duração total da resposta) | `900` | `1800` |
 | `API_MAX_TOKENS` | Máximo de tokens de resposta enviados ao modelo (`openai`: `max_tokens`; `ollama`: `options.num_predict`). Útil em servidores com limite padrão baixo (ex.: `1024`), principalmente com raciocínio ativado | *(o servidor decide)* | `4096` |
 | `API_REASONING_BUDGET` | *(Pantheon)* Limite de tokens no bloco `<think>` antes de forçar `</think>` (`reasoning_budget`) | *(padrão do modelo)* | `1024` |
+| `API_TEMPERATURE` | Temperatura de amostragem (`0` = determinístico/greedy). Valores menores ajudam em tabelas e código | *(o servidor decide)* | `0.5` |
+| `API_TOP_P` | Amostragem nucleus (`top_p`) | *(o servidor decide)* | `0.9` |
+| `API_TOP_K` | Limite `top_k` (ignorado na OpenAI oficial, que não aceita esse campo) | *(o servidor decide)* | `20` |
+| `API_PRESENCE_PENALTY` | Penalidade de presença (`presence_penalty`), útil para evitar loops de repetição (ex.: `1.0`–`1.5` no Qwen3/Pantheon) | *(o servidor decide)* | `1.2` |
+| `API_FREQUENCY_PENALTY` | Penalidade de frequência (`frequency_penalty`) | *(o servidor decide)* | `0` |
+| `PANTHEON_SESSION_CACHE` | *(Pantheon)* Habilita *prefix cache* por conversa via `session_id`/`X-Session-Id`/`think_history` (`0` para desativar) | `1` | `0` |
 | `DB_HOST` | Host do banco de dados MySQL/MariaDB | `localhost` | `localhost` |
 | `DB_NAME` | Nome do banco de dados da aplicação | `chat_app` | `chat_app` |
 | `DB_USER` | Usuário do banco de dados | `ubuntu` | Seu usuário MySQL/MariaDB |
@@ -204,7 +210,7 @@ A configuração é realizada por variáveis de ambiente lidas diretamente pelo 
 * **Controle de Raciocínio (`think`):**
   * Quando ativado no botão **Raciocínio ON**, instrui o sistema como assistente analítico e, para modelos da série `o1`/`o3`, define `"reasoning_effort": "medium"`.
   * Quando desativado (**Raciocínio OFF**), instrui o modelo a responder de forma concisa e sem raciocínio prévio (e define `"reasoning_effort": "low"` na série `o1`/`o3`).
-* **Temperatura e Top-P:** Não são fixados no payload de `chat.php`, delegando ao servidor de inferência os valores padrão otimizados para cada modelo (o que também evita erros em modelos de raciocínio como `o1`/`o3` que rejeitam `temperature` customizada).
+* **Amostragem e Penalidades (`temperature`, `top_p`, `top_k`, `presence_penalty`, `frequency_penalty`):** Omitidos por padrão (delegando ao servidor os valores padrão de cada modelo), mas configuráveis opcionalmente no `.env` via `API_TEMPERATURE`, `API_TOP_P`, `API_TOP_K`, `API_PRESENCE_PENALTY` e `API_FREQUENCY_PENALTY` (ignorados na série `o1`/`o3`/`o4` da OpenAI; `top_k` também não é enviado para `api.openai.com`).
 
 ---
 

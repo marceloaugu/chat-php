@@ -79,7 +79,19 @@ function ollama_convert_message(array $message): array {
 /**
  * Monta o payload de /api/chat. $think: true/false envia o parâmetro; null omite.
  */
-function ollama_build_payload(string $model, array $messages, ?bool $think, string $numGpu, string $numCtx, int $maxTokens = 0): array {
+function ollama_build_payload(
+    string $model,
+    array $messages,
+    ?bool $think,
+    string $numGpu,
+    string $numCtx,
+    int $maxTokens = 0,
+    ?float $temperature = null,
+    ?float $topP = null,
+    int $topK = 0,
+    ?float $presencePenalty = null,
+    ?float $frequencyPenalty = null
+): array {
     $data = [
         'model' => $model,
         'messages' => array_map('ollama_convert_message', $messages),
@@ -95,6 +107,21 @@ function ollama_build_payload(string $model, array $messages, ?bool $think, stri
     }
     if ($maxTokens > 0) {
         $options['num_predict'] = $maxTokens;
+    }
+    if ($temperature !== null) {
+        $options['temperature'] = $temperature;
+    }
+    if ($topP !== null) {
+        $options['top_p'] = $topP;
+    }
+    if ($topK > 0) {
+        $options['top_k'] = $topK;
+    }
+    if ($presencePenalty !== null) {
+        $options['presence_penalty'] = $presencePenalty;
+    }
+    if ($frequencyPenalty !== null) {
+        $options['frequency_penalty'] = $frequencyPenalty;
     }
     if (!empty($options)) {
         $data['options'] = $options;
